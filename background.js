@@ -9,8 +9,194 @@ chrome.action.onClicked.addListener(async () => {
   chrome.tabs.create({ url: chrome.runtime.getURL("canvas.html") });
 });
 
-// Map of tileId -> { tabId, isAttached, url, mode, width, height, nativeJumped }
+// Map of tileId -> { tabId, windowId, isAttached, url, mode, width, height, nativeJumped, lastFrameAt, lastText, lastSnapshotHash }
 const activeTiles = new Map();
+let activePort = null;
+let snapshotDebounceTimer = null;
+
+const PAYMENT_URL_RE = /(razorpay|stripe\.com|paytm|phonepe|billdesk|ccavenue|juspay|cashfree|\/checkout|\/payment|\/pay\b|\/upi\b|3dsecure|acs\.|netbanking)/i;
+
+function isPaymentUrl(url) {
+  return Boolean(url && PAYMENT_URL_RE.test(url));
+}
+
+function textDiffRatio(prev = "", next = "") {
+  if (!prev && !next) return 0;
+  if (!prev || !next) return 1;
+  if (prev === next) return 0;
+  const maxLen = Math.max(prev.length, next.length);
+  const a = new Set(prev.toLowerCase().split(/\s+/).filter(Boolean));
+  const b = new Set(next.toLowerCase().split(/\s+/).filter(Boolean));
+  let overlap = 0;
+  for (const w of a) if (b.has(w)) overlap++;
+  const union = a.size + b.size - overlap;
+  const jaccardDiff = union === 0 ? 0 : 1 - overlap / union;
+  const lenDiff = Math.abs(prev.length - next.length) / maxLen;
+  return Math.max(jaccardDiff, lenDiff);
+}
+
+async function extractTileSnapshot(tileId, tile) {
+  if (!tile || !tile.isAttached) return null;
+  const res = await sendCdp(tile.tabId, "Runtime.evaluate", {
+    returnByValue: true,
+    expression: `(() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const s = getComputedStyle(el);
+        return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+      };
+
+      const getLabel = (el) => {
+        if (el.id) {
+          const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+          if (lbl && lbl.innerText) return lbl.innerText.trim();
+        }
+        const wrap = el.closest('label');
+        if (wrap && wrap.innerText) return wrap.innerText.trim();
+        return (
+          el.getAttribute('aria-label') ||
+          el.getAttribute('placeholder') ||
+          el.getAttribute('name') ||
+          el.id ||
+          ''
+        ).trim();
+      };
+
+      // Clean readable text (strip scripts, styles, SVGs, nav, footer)
+      const clone = document.body ? document.body.cloneNode(true) : null;
+      let cleanText = '';
+      if (clone) {
+        clone.querySelectorAll('script,style,svg,noscript,nav,footer').forEach(n => n.remove());
+        cleanText = (clone.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 3000);
+      }
+
+      // Tag safe form inputs (never read or tag password / card / cvv fields)
+      const inputs = [];
+      let inIdx = 0;
+      document.querySelectorAll('input, textarea, select, [contenteditable="true"]').forEach((el) => {
+        if (inIdx >= 25 || !isVisible(el)) return;
+        const type = (el.getAttribute('type') || el.tagName).toLowerCase();
+        const label = getLabel(el);
+        const sensitive = type === 'password' || /(card|cvv|cvc|pin|otp|secret)/i.test(label + ' ' + (el.name || ''));
+        if (sensitive) return;
+        const mcId = 'mc-in-' + inIdx++;
+        el.setAttribute('data-mc-id', mcId);
+        inputs.push({
+          id: mcId,
+          tag: el.tagName.toLowerCase(),
+          type,
+          name: el.name || '',
+          label: label.slice(0, 80),
+          value: (el.value || el.innerText || '').slice(0, 100)
+        });
+      });
+
+      // Tag top visible clickable actions (buttons, links, option rows)
+      const actions = [];
+      let actIdx = 0;
+      document.querySelectorAll('button, a[href], [role="button"], input[type="submit"]').forEach((el) => {
+        if (actIdx >= 30 || !isVisible(el)) return;
+        const txt = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        if (!txt || txt.length > 90) return;
+        const mcId = 'mc-act-' + actIdx++;
+        el.setAttribute('data-mc-id', mcId);
+        actions.push({ id: mcId, tag: el.tagName.toLowerCase(), text: txt });
+      });
+
+      return {
+        url: location.href,
+        title: document.title || '',
+        text: cleanText,
+        inputs,
+        actions
+      };
+    })()`
+  });
+
+  return res && res.result ? res.result.value : null;
+}
+
+async function collectAndSendSnapshots(force = false) {
+  if (!activePort || activeTiles.size === 0) return;
+  const snapshots = [];
+  let changed = force;
+
+  for (const [tileId, tile] of activeTiles.entries()) {
+    if (!tile.isAttached) continue;
+    const snap = await extractTileSnapshot(tileId, tile);
+    if (!snap) continue;
+    if (textDiffRatio(tile.lastText || "", snap.text) > 0.2) {
+      changed = true;
+    }
+    tile.lastText = snap.text;
+    tile.url = snap.url || tile.url;
+    snapshots.push({ tileId, ...snap });
+  }
+
+  if (changed && snapshots.length > 0) {
+    try {
+      activePort.postMessage({ type: "TILES_SNAPSHOT", tiles: snapshots });
+    } catch (_) {}
+  }
+}
+
+function scheduleSnapshot(delayMs = 1500, force = false) {
+  if (snapshotDebounceTimer) clearTimeout(snapshotDebounceTimer);
+  snapshotDebounceTimer = setTimeout(() => {
+    collectAndSendSnapshots(force).catch(() => {});
+  }, delayMs);
+}
+
+async function fillFieldOnTile(tile, fieldId, value) {
+  if (!tile || !tile.isAttached || !fieldId) return false;
+  const prep = await sendCdp(tile.tabId, "Runtime.evaluate", {
+    returnByValue: true,
+    expression: `(() => {
+      const el = document.querySelector('[data-mc-id="${fieldId.replace(/"/g, '\\"')}"]');
+      if (!el) return { ok: false };
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      el.focus();
+      if (el.isContentEditable) {
+        el.innerText = ${JSON.stringify(String(value ?? ""))};
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: ${JSON.stringify(String(value ?? ""))} }));
+        return { ok: true, usedNative: true };
+      }
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) {
+        desc.set.call(el, ${JSON.stringify(String(value ?? ""))});
+      } else {
+        el.value = ${JSON.stringify(String(value ?? ""))};
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return { ok: true };
+    })()`
+  });
+  return Boolean(prep && prep.result && prep.result.value && prep.result.value.ok);
+}
+
+async function clickTaggedElementOnTile(tile, targetId) {
+  if (!tile || !tile.isAttached || !targetId) return false;
+  const rectRes = await sendCdp(tile.tabId, "Runtime.evaluate", {
+    returnByValue: true,
+    expression: `(() => {
+      const el = document.querySelector('[data-mc-id="${targetId.replace(/"/g, '\\"')}"]');
+      if (!el) return null;
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`
+  });
+  const pt = rectRes && rectRes.result ? rectRes.result.value : null;
+  if (!pt) return false;
+  await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y });
+  await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+  await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+  return true;
+}
 
 // Helper to restore spatial viewport if user interacted after jumping to native tab
 async function restoreSpatialViewport(tile) {
@@ -72,19 +258,27 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
 });
 
-// Update tile URL when page navigates to a new site/page
+// Update tile URL when page navigates to a new site/page & detect payment gates
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.url) {
-    for (const [tileId, tile] of activeTiles.entries()) {
-      if (tile.tabId === tabId) {
-        tile.url = changeInfo.url;
+  for (const [tileId, tile] of activeTiles.entries()) {
+    if (tile.tabId !== tabId) continue;
+    if (changeInfo.url) {
+      tile.url = changeInfo.url;
+      if (isPaymentUrl(changeInfo.url) && activePort) {
+        try {
+          activePort.postMessage({ type: "PAYMENT_DETECTED", tileId, url: changeInfo.url });
+        } catch (_) {}
       }
+    }
+    if (changeInfo.status === "complete") {
+      scheduleSnapshot(1500, false);
     }
   }
 });
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "cdp-stream") return;
+  activePort = port;
 
   async function cleanupTile(tileId) {
     const tile = activeTiles.get(tileId);
@@ -94,7 +288,11 @@ chrome.runtime.onConnect.addListener((port) => {
       await chrome.debugger.detach({ tabId: tile.tabId });
     } catch (_) {}
     try {
-      await chrome.tabs.remove(tile.tabId);
+      if (tile.windowId) {
+        await chrome.windows.remove(tile.windowId);
+      } else {
+        await chrome.tabs.remove(tile.tabId);
+      }
     } catch (_) {}
   }
 
@@ -104,128 +302,174 @@ chrome.runtime.onConnect.addListener((port) => {
     }
   }
 
-  // Screencast frame listener multiplexed across all active tiles
+  // Screencast frame & file chooser listener multiplexed across all active tiles
   const onEvent = (source, method, params) => {
-    if (method === "Page.screencastFrame") {
-      let matchedTileId = null;
-      for (const [tId, tile] of activeTiles.entries()) {
-        if (tile.tabId === source.tabId) {
-          matchedTileId = tId;
-          break;
-        }
+    let matchedTileId = null;
+    for (const [tId, tile] of activeTiles.entries()) {
+      if (tile.tabId === source.tabId) {
+        matchedTileId = tId;
+        break;
       }
+    }
+    if (!matchedTileId) return;
 
-      if (matchedTileId) {
-        port.postMessage({
-          type: "FRAME",
-          tileId: matchedTileId,
-          data: params.data,
-          metadata: params.metadata
-        });
-        sendCdp(source.tabId, "Page.screencastFrameAck", {
-          sessionId: params.sessionId
-        });
-      }
+    if (method === "Page.screencastFrame") {
+      const tile = activeTiles.get(matchedTileId);
+      if (tile) tile.lastFrameAt = Date.now();
+      port.postMessage({
+        type: "FRAME",
+        tileId: matchedTileId,
+        data: params.data,
+        metadata: params.metadata
+      });
+      sendCdp(source.tabId, "Page.screencastFrameAck", {
+        sessionId: params.sessionId
+      });
+    }
+
+    if (method === "Page.fileChooserOpened") {
+      port.postMessage({
+        type: "FILE_CHOOSER_OPENED",
+        tileId: matchedTileId,
+        mode: params.mode,
+        backendNodeId: params.backendNodeId || null
+      });
     }
   };
 
   chrome.debugger.onEvent.addListener(onEvent);
 
+  async function spawnSingleTile(msg) {
+    const tileId = msg.tileId;
+    try {
+      if (activeTiles.has(tileId)) {
+        await cleanupTile(tileId);
+      }
+
+      let targetUrl = (msg.url || "").trim();
+      if (!/^https?:\/\//i.test(targetUrl)) {
+        targetUrl = "https://" + targetUrl;
+      }
+
+      const mode = msg.mode || "desktop";
+      const width = mode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width;
+      const height = mode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height;
+
+      // Dedicated unfocused window keeps tab active in Chromium compositor without stealing focus
+      let tabId = null;
+      let windowId = null;
+      try {
+        const win = await chrome.windows.create({
+          url: "about:blank",
+          focused: false,
+          width: width + 24,
+          height: height + 90,
+          type: "normal"
+        });
+        windowId = win.id;
+        tabId = win.tabs && win.tabs[0] ? win.tabs[0].id : null;
+      } catch (_) {}
+
+      if (!tabId) {
+        const tab = await chrome.tabs.create({ url: "about:blank", active: false });
+        tabId = tab.id;
+      }
+
+      let attached = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await chrome.debugger.attach({ tabId }, "1.3");
+          attached = true;
+          break;
+        } catch (_) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+      if (!attached) throw new Error("Could not attach debugger to tab");
+
+      activeTiles.set(tileId, {
+        tabId,
+        windowId,
+        isAttached: true,
+        url: targetUrl,
+        mode,
+        width,
+        height,
+        lastFrameAt: Date.now(),
+        lastText: ""
+      });
+
+      await sendCdp(tabId, "Page.enable");
+      await sendCdp(tabId, "DOM.enable");
+      await sendCdp(tabId, "Network.enable");
+      await sendCdp(tabId, "Page.setInterceptFileChooserDialog", { enabled: true }).catch(() => {});
+
+      await sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
+        source: `
+          document.addEventListener('click', (e) => {
+            const a = e.target && e.target.closest ? e.target.closest('a') : null;
+            if (a && a.target === '_blank') a.target = '_self';
+          }, true);
+          window.open = function(url) {
+            if (url) window.location.href = url;
+            return window;
+          };
+        `
+      }).catch(() => {});
+
+      await sendCdp(tabId, "Emulation.setUserAgentOverride", {
+        userAgent: mode === "desktop" ? DESKTOP_UA : MOBILE_UA,
+        platform: mode === "desktop" ? "Win32" : "Linux armv8l"
+      });
+
+      await sendCdp(tabId, "Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: mode !== "desktop",
+        fitWindow: false
+      });
+
+      await sendCdp(tabId, "Emulation.setVisibleSize", { width, height }).catch(() => {});
+      await sendCdp(tabId, "Emulation.setTouchEmulationEnabled", {
+        enabled: mode !== "desktop",
+        configuration: mode !== "desktop" ? "mobile" : "desktop"
+      });
+
+      await sendCdp(tabId, "Page.startScreencast", {
+        format: "jpeg",
+        quality: 80,
+        everyNthFrame: 1
+      });
+
+      await sendCdp(tabId, "Page.navigate", { url: targetUrl });
+
+      port.postMessage({
+        type: "TILE_READY",
+        tileId,
+        tabId,
+        url: targetUrl,
+        mode,
+        width,
+        height
+      });
+    } catch (err) {
+      console.error("Error spawning tile tab:", err);
+      port.postMessage({ type: "ERROR", tileId, error: err.message });
+    }
+  }
+
   port.onMessage.addListener(async (msg) => {
     // 1. SPAWN A NEW TILE TAB
     if (msg.type === "SPAWN_TILE") {
-      const tileId = msg.tileId;
-      try {
-        if (activeTiles.has(tileId)) {
-          await cleanupTile(tileId);
-        }
+      await spawnSingleTile(msg);
+    }
 
-        let targetUrl = (msg.url || "").trim();
-        if (!/^https?:\/\//i.test(targetUrl)) {
-          targetUrl = "https://" + targetUrl;
-        }
-
-        // Start tab at about:blank so emulation & desktop User-Agent are locked in BEFORE the site loads
-        const tab = await chrome.tabs.create({ url: "about:blank", active: false });
-        const tabId = tab.id;
-
-        // Resilient debugger attach with retry
-        let attached = false;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            await chrome.debugger.attach({ tabId }, "1.3");
-            attached = true;
-            break;
-          } catch (_) {
-            await new Promise((r) => setTimeout(r, 100));
-          }
-        }
-        if (!attached) throw new Error("Could not attach debugger to tab");
-
-        const mode = msg.mode || "desktop";
-        const width = mode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width;
-        const height = mode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height;
-        activeTiles.set(tileId, { tabId, isAttached: true, url: targetUrl, mode, width, height });
-
-        await sendCdp(tabId, "Page.enable");
-        await sendCdp(tabId, "Network.enable");
-
-        // Force window.open calls to navigate in-place instead of popping open a new tab
-        await sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
-          source: `
-            window.open = function(url) {
-              if (url) window.location.href = url;
-              return window;
-            };
-          `
-        }).catch(() => {});
-
-        // Emulation applied BEFORE navigation
-        await sendCdp(tabId, "Emulation.setUserAgentOverride", {
-          userAgent: mode === "desktop" ? DESKTOP_UA : MOBILE_UA,
-          platform: mode === "desktop" ? "Win32" : "Linux armv8l"
-        });
-
-        await sendCdp(tabId, "Emulation.setDeviceMetricsOverride", {
-          width,
-          height,
-          deviceScaleFactor: 1,
-          mobile: mode !== "desktop",
-          fitWindow: false
-        });
-
-        await sendCdp(tabId, "Emulation.setVisibleSize", {
-          width,
-          height
-        }).catch(() => {});
-
-        await sendCdp(tabId, "Emulation.setTouchEmulationEnabled", {
-          enabled: mode !== "desktop",
-          configuration: mode !== "desktop" ? "mobile" : "desktop"
-        });
-
-        // Screencast stream
-        await sendCdp(tabId, "Page.startScreencast", {
-          format: "jpeg",
-          quality: 80,
-          everyNthFrame: 1
-        });
-
-        // Navigate cleanly to the target URL with all desktop emulation active
-        await sendCdp(tabId, "Page.navigate", { url: targetUrl });
-
-        port.postMessage({
-          type: "TILE_READY",
-          tileId,
-          tabId,
-          url: targetUrl,
-          mode,
-          width,
-          height
-        });
-      } catch (err) {
-        console.error("Error spawning tile tab:", err);
-        port.postMessage({ type: "ERROR", tileId, error: err.message });
+    // 1a. SPAWN MULTIPLE TILES FROM GOAL BAR
+    if (msg.type === "SPAWN_BATCH" && Array.isArray(msg.sites)) {
+      const sites = msg.sites.slice(0, 4);
+      for (const site of sites) {
+        await spawnSingleTile(site);
       }
     }
 
@@ -436,10 +680,12 @@ chrome.runtime.onConnect.addListener((port) => {
     if (msg.type === "TOUCH_EVENT") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
+        const curW = tile.width || MOBILE_VIEWPORT.width;
+        const curH = tile.height || MOBILE_VIEWPORT.height;
         try {
           const points = (msg.touchPoints || []).map((p) => ({
-            x: Math.max(0, Math.min(VIEWPORT.width, Math.round(p.ratioX * VIEWPORT.width))),
-            y: Math.max(0, Math.min(VIEWPORT.height, Math.round(p.ratioY * VIEWPORT.height)))
+            x: Math.max(0, Math.min(curW, Math.round(p.ratioX * curW))),
+            y: Math.max(0, Math.min(curH, Math.round(p.ratioY * curH)))
           }));
           await sendCdp(tile.tabId, "Input.dispatchTouchEvent", {
             type: msg.touchType,
@@ -562,9 +808,110 @@ chrome.runtime.onConnect.addListener((port) => {
         }
       }
     }
+
+    // 9. ADAPTIVE FPS + 500ms STALL WATCHDOG
+    if (msg.type === "SET_ACTIVE_TILE") {
+      for (const [tId, tile] of activeTiles.entries()) {
+        if (!tile.isAttached) continue;
+        const isActive = tId === msg.tileId;
+        sendCdp(tile.tabId, "Page.startScreencast", {
+          format: "jpeg",
+          quality: isActive ? 80 : 60,
+          everyNthFrame: isActive ? 1 : 4
+        }).catch(() => {});
+        if (isActive && Date.now() - (tile.lastFrameAt || 0) > 500) {
+          sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 80 }).then((res) => {
+            if (res && res.data) {
+              tile.lastFrameAt = Date.now();
+              port.postMessage({ type: "FRAME", tileId: tId, data: res.data });
+            }
+          }).catch(() => {});
+        }
+      }
+    }
+
+    // 10. MANUAL OR ON-DEMAND CLEAN SNAPSHOT EXTRACTION
+    if (msg.type === "EXTRACT_ALL_TILES") {
+      await collectAndSendSnapshots(true);
+    }
+
+    // 11. REACT-SAFE FORM AUTO-FILL (Never auto-submits)
+    if (msg.type === "APPLY_FILL") {
+      const tile = activeTiles.get(msg.tileId);
+      const results = [];
+      if (tile && tile.isAttached && Array.isArray(msg.fields)) {
+        for (const f of msg.fields) {
+          const ok = await fillFieldOnTile(tile, f.id, f.value);
+          results.push({ id: f.id, ok });
+        }
+        scheduleSnapshot(800, false);
+      }
+      port.postMessage({ type: "FILL_RESULT", tileId: msg.tileId, results });
+    }
+
+    // 12. CLICK TAGGED ELEMENT BY data-mc-id
+    if (msg.type === "CLICK_ELEMENT") {
+      const tile = activeTiles.get(msg.tileId);
+      const ok = await clickTaggedElementOnTile(tile, msg.targetId);
+      if (ok) scheduleSnapshot(1200, false);
+      port.postMessage({ type: "CLICK_RESULT", tileId: msg.tileId, targetId: msg.targetId, ok });
+    }
+
+    // 13. 1-2 STEP USER-APPROVED ASSISTED ACTION (e.g. ChatGPT prompt or post-login search)
+    if (msg.type === "ASSISTED_ACTION") {
+      const tile = activeTiles.get(msg.tileId);
+      let ok = false;
+      if (tile && tile.isAttached) {
+        if (msg.inputId && msg.text !== undefined) {
+          ok = await fillFieldOnTile(tile, msg.inputId, msg.text);
+        }
+        if (msg.submitTargetId) {
+          await new Promise((r) => setTimeout(r, 150));
+          ok = (await clickTaggedElementOnTile(tile, msg.submitTargetId)) || ok;
+        }
+        scheduleSnapshot(1500, false);
+      }
+      port.postMessage({ type: "ASSISTED_ACTION_RESULT", tileId: msg.tileId, ok });
+    }
+
+    // 14. UPLOAD LOCAL FILE INTO <input type="file"> (Search-to-Upload)
+    if (msg.type === "UPLOAD_FILE") {
+      const tile = activeTiles.get(msg.tileId);
+      let ok = false;
+      if (tile && tile.isAttached && Array.isArray(msg.files) && msg.files.length > 0) {
+        try {
+          if (msg.backendNodeId) {
+            await sendCdp(tile.tabId, "DOM.setFileInputFiles", {
+              files: msg.files,
+              backendNodeId: msg.backendNodeId
+            });
+            ok = true;
+          } else {
+            const doc = await sendCdp(tile.tabId, "DOM.getDocument", { depth: 1 });
+            if (doc && doc.root) {
+              const q = await sendCdp(tile.tabId, "DOM.querySelector", {
+                nodeId: doc.root.nodeId,
+                selector: msg.selector || 'input[type="file"]'
+              });
+              if (q && q.nodeId) {
+                await sendCdp(tile.tabId, "DOM.setFileInputFiles", {
+                  files: msg.files,
+                  nodeId: q.nodeId
+                });
+                ok = true;
+              }
+            }
+          }
+        } catch (err) {
+          console.warn("Error uploading file via CDP:", err);
+        }
+      }
+      port.postMessage({ type: "UPLOAD_RESULT", tileId: msg.tileId, ok });
+    }
   });
 
   port.onDisconnect.addListener(() => {
+    if (activePort === port) activePort = null;
     chrome.debugger.onEvent.removeListener(onEvent);
     cleanupAllTiles();
   });

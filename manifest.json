@@ -6,7 +6,8 @@
   "permissions": [
     "debugger",
     "tabs",
-    "scripting"
+    "scripting",
+    "storage"
   ],
   "host_permissions": [
     "<all_urls>"
