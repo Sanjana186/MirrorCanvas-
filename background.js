@@ -385,25 +385,10 @@ chrome.runtime.onConnect.addListener((port) => {
       const width = mode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width;
       const height = mode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height;
 
-      // Dedicated unfocused window keeps tab active in Chromium compositor without stealing focus
-      let tabId = null;
-      let windowId = null;
-      try {
-        const win = await chrome.windows.create({
-          url: "about:blank",
-          focused: false,
-          width: width + 24,
-          height: height + 90,
-          type: "normal"
-        });
-        windowId = win.id;
-        tabId = win.tabs && win.tabs[0] ? win.tabs[0].id : null;
-      } catch (_) {}
-
-      if (!tabId) {
-        const tab = await chrome.tabs.create({ url: "about:blank", active: false });
-        tabId = tab.id;
-      }
+      // Open as a tab in the current Chrome window (avoids Windows native window occlusion stalling paint)
+      const tab = await chrome.tabs.create({ url: "about:blank", active: false });
+      const tabId = tab.id;
+      const windowId = null;
 
       let attached = false;
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -468,10 +453,8 @@ chrome.runtime.onConnect.addListener((port) => {
 
       await sendCdp(tabId, "Page.startScreencast", {
         format: "jpeg",
-        quality: 50,
-        maxWidth: width,
-        maxHeight: height,
-        everyNthFrame: 3
+        quality: 75,
+        everyNthFrame: 1
       });
 
       await sendCdp(tabId, "Page.navigate", { url: targetUrl });
@@ -587,7 +570,7 @@ chrome.runtime.onConnect.addListener((port) => {
       await cleanupAllTiles();
     }
 
-    // 3. RELAY CLICKS (Non-blocking instant CDP click)
+    // 3. RELAY CLICKS
     if (msg.type === "CLICK") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -596,27 +579,43 @@ chrome.runtime.onConnect.addListener((port) => {
         const curH = tile.height || MOBILE_VIEWPORT.height;
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
-        const clickTime = Date.now();
 
-        (async () => {
+        try {
+          chrome.scripting.executeScript({
+            target: { tabId: tile.tabId },
+            func: (clickX, clickY) => {
+              const el = document.elementFromPoint(clickX, clickY);
+              if (el) {
+                if (el.focus) el.focus();
+                const anchor = el.closest ? el.closest('a') : null;
+                if (anchor) {
+                  if (anchor.target === '_blank') anchor.target = '_self';
+                  if (anchor.href && !anchor.href.startsWith('javascript:')) {
+                    window.location.href = anchor.href;
+                    return;
+                  }
+                  anchor.click();
+                  return;
+                }
+                const btn = el.closest ? el.closest('button') : null;
+                if (btn) {
+                  btn.click();
+                  return;
+                }
+                el.click();
+              }
+            },
+            args: [x, y]
+          }).catch(() => {});
+
           await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
           await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
           await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
-          setTimeout(() => {
-            if ((tile.lastFrameAt || 0) < clickTime) {
-              sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 55 }).then((res) => {
-                if (res && res.data) {
-                  tile.lastFrameAt = Date.now();
-                  port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
-                }
-              }).catch(() => {});
-            }
-          }, 250);
-        })().catch(() => {});
+        } catch (_) {}
       }
     }
 
-    // 4. RELAY SCROLL (Instant 0ms mouseWheel — never queues synthesizeScrollGesture)
+    // 4. RELAY SCROLL
     if (msg.type === "SCROLL") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -624,6 +623,18 @@ chrome.runtime.onConnect.addListener((port) => {
         const curH = tile.height || MOBILE_VIEWPORT.height;
         const scrollY = Math.round(msg.deltaY || 0);
         const scrollX = Math.round(msg.deltaX || 0);
+
+        chrome.scripting.executeScript({
+          target: { tabId: tile.tabId },
+          func: (dy, dx) => {
+            window.scrollBy({ top: dy, left: dx, behavior: "instant" });
+            if (document.scrollingElement) document.scrollingElement.scrollTop += dy;
+            const active = document.activeElement;
+            if (active && active.scrollHeight > active.clientHeight) active.scrollTop += dy;
+          },
+          args: [scrollY, scrollX]
+        }).catch(() => {});
+
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
 
@@ -634,6 +645,15 @@ chrome.runtime.onConnect.addListener((port) => {
           deltaX: scrollX,
           deltaY: scrollY
         }).catch(() => {});
+
+        setTimeout(() => {
+          sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 75 }).then((res) => {
+            if (res && res.data) {
+              tile.lastFrameAt = Date.now();
+              port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
+            }
+          }).catch(() => {});
+        }, 50);
       }
     }
 
