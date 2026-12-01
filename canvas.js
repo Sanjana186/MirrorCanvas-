@@ -399,6 +399,8 @@ class TileInstance {
     this.canvas.width = w;
     this.canvas.height = h;
 
+    if (this.isLocalDoc) return;
+
     if (showLoader) {
       this.loader.style.display = "flex";
       this.loader.querySelector("p").textContent = `Switching to ${targetMode} view & updating...`;
