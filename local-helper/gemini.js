@@ -1077,6 +1077,28 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
   }
 
   const isFillGoal = /\b(fill|form|apply|autofill|register)\b/i.test(goal);
+  const isSingleChatOnly =
+    safeTiles.length === 1 &&
+    !isFillGoal &&
+    /(chatgpt\.com|chat\.openai\.com|claude\.ai|gemini\.google\.com|perplexity\.ai)/i.test(safeTiles[0].url || "");
+
+  if (isSingleChatOnly) {
+    return {
+      summary: "ChatGPT is ready. Open a document or second tab beside it to draft a prompt.",
+      type: "none",
+      message: "Open a document or second tab beside ChatGPT to analyze together.",
+      actionLabel: null,
+      payload: {},
+      activityLogEntry: {
+        timestamp: new Date().toISOString(),
+        engine: "rules",
+        action: "chat_waiting_for_context",
+        sources: [safeTiles[0].title || safeTiles[0].url],
+        details: "Skipped unselected Vault files while only ChatGPT is open"
+      }
+    };
+  }
+
   const facts = approvedDocsOnly ? factStore.getAllFacts() : [];
   // Only include unselected Vault excerpts when 1 tab is open or goal is form-filling.
   // When 2+ tiles are open on the board, Gemini reasons STRICTLY on what is actually open on screen!
@@ -1114,7 +1136,7 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
     })),
     factsCount: facts.length
   };
-  const cacheKey = diskCache.makeKey("analyze-v3", cachePayload);
+  const cacheKey = diskCache.makeKey("analyze-v4", cachePayload);
 
   const systemInstruction = `You are MirrorCanvas's Proactive Cross-Tab Copilot.
 Focus on high-value workflows: Job Applications (resume vs job requirements & form filling), Compatibility/Spec/Policy Checks (PC parts, travel schedules, cancellation rules), Multi-Source Research (spotting contradictions or missing perspectives), and Cross-Tile Assisted Actions (drafting prompts in an AI chat tile from an open PDF/article tile). Avoid generic e-commerce price-shopping clichés.
