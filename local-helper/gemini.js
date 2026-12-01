@@ -762,7 +762,7 @@ Payload shapes by type:
   const docSnippets = approvedDocsOnly
     ? factStore.getAllFilesSummary().slice(0, 6).map((f) => ({
         source: f.name,
-        text: (f.snippet || "").slice(0, 500)
+        text: (f.excerpt || f.snippet || "").slice(0, 1000)
       }))
     : [];
 

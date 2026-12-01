@@ -408,6 +408,7 @@ class SafeFolderStore {
       path: r.path,
       origin: r.origin,
       snippet: r.snippet,
+      excerpt: (r.text || "").replace(/\s+/g, " ").slice(0, 1000) || r.snippet,
       fields: r.fields,
       status: r.status,
       indexedAt: r.indexedAt
