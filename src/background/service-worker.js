@@ -11,6 +11,17 @@ chrome.action.onClicked.addListener(async () => {
 
 // Map of tileId -> { tabId, isAttached, url, mode, width, height, nativeJumped }
 const activeTiles = new Map();
+const activePorts = new Set();
+
+function broadcastToPorts(message) {
+  for (const p of activePorts) {
+    try {
+      p.postMessage(message);
+    } catch (_) {
+      activePorts.delete(p);
+    }
+  }
+}
 
 // Helper to restore spatial viewport if user interacted after jumping to native tab
 async function restoreSpatialViewport(tile) {
@@ -73,11 +84,18 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 // Update tile URL when page navigates to a new site/page
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.url) {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url || changeInfo.status === "complete") {
     for (const [tileId, tile] of activeTiles.entries()) {
       if (tile.tabId === tabId) {
-        tile.url = changeInfo.url;
+        if (changeInfo.url) tile.url = changeInfo.url;
+        broadcastToPorts({
+          type: "TILE_NAVIGATED",
+          tileId,
+          url: tile.url,
+          title: tab?.title || "",
+          status: changeInfo.status || "loading"
+        });
       }
     }
   }
@@ -85,6 +103,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "cdp-stream") return;
+  activePorts.add(port);
 
   async function cleanupTile(tileId) {
     const tile = activeTiles.get(tileId);
@@ -562,9 +581,119 @@ chrome.runtime.onConnect.addListener((port) => {
         }
       }
     }
+    // 9. EXTRACT LIGHTWEIGHT PAGE CONTEXT FOR PROACTIVE COPILOT
+    if (msg.type === "EXTRACT_CONTEXT") {
+      const tile = activeTiles.get(msg.tileId);
+      if (tile && tile.isAttached) {
+        try {
+          const results = await chrome.scripting.executeScript({
+            target: { tabId: tile.tabId },
+            func: () => {
+              const text = (document.body ? document.body.innerText : "")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 2000);
+              const inputs = Array.from(document.querySelectorAll("input, textarea, select"))
+                .filter((el) => {
+                  const t = (el.type || "").toLowerCase();
+                  return !["hidden", "password", "submit", "button", "reset", "file"].includes(t);
+                })
+                .slice(0, 20)
+                .map((el) => ({
+                  name: el.name || "",
+                  id: el.id || "",
+                  placeholder: el.placeholder || "",
+                  type: el.type || "text",
+                  label: (el.closest("label")?.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 60)
+                }));
+              return {
+                url: window.location.href,
+                title: document.title || "",
+                text,
+                formFields: inputs
+              };
+            }
+          });
+          const payload = results?.[0]?.result;
+          if (payload) {
+            port.postMessage({
+              type: "CONTEXT_SNAPSHOT",
+              tileId: msg.tileId,
+              ...payload
+            });
+          }
+        } catch (_) {}
+      }
+    }
+
+    // 10. APPROVE-ONLY FORM FILL (NEVER AUTO-SUBMITS)
+    if (msg.type === "FILL_FIELDS") {
+      const tile = activeTiles.get(msg.tileId);
+      if (tile && tile.isAttached && Array.isArray(msg.fields)) {
+        try {
+          const results = await chrome.scripting.executeScript({
+            target: { tabId: tile.tabId },
+            func: (fieldDefs) => {
+              const inputs = Array.from(document.querySelectorAll("input, textarea")).filter((el) => {
+                const t = (el.type || "").toLowerCase();
+                return !["hidden", "password", "submit", "button", "reset", "file", "checkbox", "radio"].includes(t) &&
+                  !el.disabled &&
+                  !el.readOnly;
+              });
+
+              let filledCount = 0;
+              const used = new Set();
+
+              for (const def of fieldDefs) {
+                const keys = Array.isArray(def.keys) ? def.keys : [];
+                const match = inputs.find((el) => {
+                  if (used.has(el)) return false;
+                  const hay = [
+                    el.name,
+                    el.id,
+                    el.placeholder,
+                    el.getAttribute("aria-label"),
+                    el.closest("label")?.innerText
+                  ]
+                    .filter(Boolean)
+                    .join(" ")
+                    .toLowerCase();
+                  return keys.some((k) => hay.includes(k.toLowerCase()));
+                });
+
+                if (match && def.value) {
+                  used.add(match);
+                  const proto = match.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+                  if (setter) {
+                    setter.call(match, def.value);
+                  } else {
+                    match.value = def.value;
+                  }
+                  match.dispatchEvent(new Event("input", { bubbles: true }));
+                  match.dispatchEvent(new Event("change", { bubbles: true }));
+                  filledCount += 1;
+                }
+              }
+
+              return { filledCount };
+            },
+            args: [msg.fields]
+          });
+
+          const filledCount = results?.[0]?.result?.filledCount || 0;
+          port.postMessage({
+            type: "FILL_RESULT",
+            tileId: msg.tileId,
+            filledCount
+          });
+        } catch (_) {}
+      }
+    }
   });
 
   port.onDisconnect.addListener(() => {
+    activePorts.delete(port);
     chrome.debugger.onEvent.removeListener(onEvent);
     cleanupAllTiles();
   });

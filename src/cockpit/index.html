@@ -3,88 +3,207 @@
 <head>
   <meta charset="UTF-8">
   <title>MirrorCanvas - Spatial Web Cockpit</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bitcount+Single:wght@400;600&family=Share+Tech&display=swap">
   <link rel="stylesheet" href="cockpit.css">
 </head>
 <body>
-  <!-- TOP NAVIGATION & INTENT BAR -->
+  <!-- REAL-TIME WEBGL LIQUID-SILK WAVE BACKDROP -->
+  <canvas id="silkBgCanvas" class="silk-bg-canvas" aria-hidden="true"></canvas>
+
+  <!-- FLOATING LIQUID-GLASS TOP BAR -->
   <header class="top-bar">
     <div class="logo-area">
-      <div class="logo">🪞 MirrorCanvas <span>MVP Cockpit</span></div>
-      <div class="status-pill">
+      <div class="logo">
+        <span class="logo-mark">🪞</span>
+        <span class="logo-text">MirrorCanvas</span>
+      </div>
+      <div class="status-pill" title="Supports up to 10 live browser tab cards side-by-side">
         <span class="status-dot"></span>
-        <span id="activeCount">0 Tiles Live</span>
+        <span id="activeCount">0 / 10</span>
       </div>
     </div>
 
-    <!-- OMNI INTENT & URL BAR -->
-    <div class="url-bar">
-      <input id="urlInput" type="text" placeholder="Enter URL or intent (e.g., news.ycombinator.com)..." />
-      <button id="spawnBtn" class="primary-btn">➕ Add Live Tile</button>
+    <!-- #OMNI UNIFIED COMMAND BAR -->
+    <div class="omni-container" id="omni">
+      <div class="url-bar">
+        <svg class="omni-search-icon lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="urlInput" type="text" autocomplete="off" placeholder="Enter URL or goal (e.g. compare MacBook Air M3)..." />
+        <button id="spawnBtn" class="primary-btn">
+          <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>Add Tile</span>
+        </button>
+      </div>
+      <div class="omni-suggestions hidden" id="omniSuggestions" aria-live="polite">
+        <div class="omni-suggestions-header">
+          <span class="omni-suggestions-label" id="omniSuggestionsLabel">Suggested Sites</span>
+          <div class="omni-suggestions-actions">
+            <button type="button" class="open-all-btn" id="openAllBtn">
+              <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span>Open All</span>
+            </button>
+            <button type="button" class="icon-ghost-btn" id="omniCloseBtn" title="Close suggestions" aria-label="Close suggestions">
+              <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="omni-pills" id="omniPills"></div>
+      </div>
     </div>
 
-    <!-- GLOBAL DEFAULT VIEW SELECTOR -->
-    <div class="global-view-selector" title="Choose default view mode for new tiles">
-      <span class="selector-label">Spawn Mode:</span>
-      <button class="view-chip" id="globalMobileBtn" title="Spawn in phone view">📱 Phone</button>
-      <button class="view-chip active" id="globalDesktopBtn" title="Spawn in widescreen desktop view">💻 Desktop</button>
-    </div>
+    <!-- DESKTOP WORKSPACE CONTROLS -->
+    <div class="toolbar-actions">
+      <div class="segmented-control global-view-selector" title="Default spawn viewport">
+        <button class="view-chip" id="globalMobileBtn" title="Spawn in phone view">
+          <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          <span>Phone</span>
+        </button>
+        <button class="view-chip active" id="globalDesktopBtn" title="Spawn in desktop view">
+          <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span>Desktop</span>
+        </button>
+      </div>
 
-    <!-- PRESET INTENT CHIPS -->
-    <div class="intent-presets">
-      <span class="preset-label">⚡ Presets:</span>
-      <button class="preset-chip" id="presetTech">💻 Tech (HN + GitHub)</button>
-      <button class="preset-chip" id="presetWiki">📚 Research (Wiki + Reddit)</button>
-      <button class="preset-chip" id="presetClear">🧹 Clear All</button>
+      <div class="toolbar-divider"></div>
+
+      <div class="intent-presets">
+        <button type="button" class="ghost-toolbar-btn file-search-trigger" id="openFileSearchBtn" title="Search local files by content to attach">📁 Docs</button>
+        <span class="attached-file-chip hidden" id="attachedFileChip" title="Active local document context"></span>
+        <button class="ghost-toolbar-btn" id="presetTech" title="Open Hacker News + GitHub Trending">Tech</button>
+        <button class="ghost-toolbar-btn" id="presetWiki" title="Open Wikipedia + Reddit">Research</button>
+        <button class="ghost-toolbar-btn subtle-danger" id="presetClear" title="Close all tiles">Clear</button>
+      </div>
+
+      <div class="toolbar-divider"></div>
+
+      <button type="button" class="ghost-toolbar-btn shelf-toggle-btn active" id="toggleShelfBtn" aria-expanded="true" title="Hide or reopen Parked Shelf">
+        <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+        <span>Parked</span>
+        <span class="toggle-badge" id="shelfToggleCount">0</span>
+      </button>
     </div>
   </header>
 
-  <!-- SPATIAL MULTI-TILE VIEWPORT WITH SIDE SHELF -->
+  <!-- SPATIAL WORKSPACE: CANVAS + COLLAPSIBLE SIDEBARS -->
   <div class="workspace-layout">
     <main class="canvas-viewport" id="viewportStage">
       <div class="tiles-stage" id="tilesContainer">
-        <!-- Floating live tiles will be positioned here -->
-      </div>
-
-      <!-- EMPTY STATE -->
-      <div id="emptyState" class="empty-state">
-        <div class="empty-icon">🌐</div>
-        <h2>Your Spatial Intent Cockpit is Ready</h2>
-        <p>Spawn websites side-by-side with full <b>💻 Desktop</b> and <b>📱 Phone</b> viewports, freeform draggable windows, corner resizing, and a side parking shelf.</p>
-        <div class="empty-features">
-          <div class="feature-tag">💻 <b>Desktop / Phone Toggle:</b> Instant 1-click mode switch on every window</div>
-          <div class="feature-tag">⤢ <b>Corner Resize & Presets:</b> Click 📱 412, 💻 820, 🖥️ 1024 or drag the ↘ corner</div>
-          <div class="feature-tag">📦 <b>Parked Shelf:</b> Put background tabs on hold to unclutter your stage</div>
-        </div>
-        <div class="empty-actions">
-          <button class="action-btn" id="emptyTechBtn">Launch Tech (Hacker News + GitHub)</button>
-          <button class="action-btn" id="emptyWikiBtn">Launch Research (Wikipedia + Reddit)</button>
-        </div>
+        <!-- Equal-width floating browser tab cards mount here -->
       </div>
     </main>
 
-    <!-- SIDE SHELF (PARKED TABS ON HOLD) -->
-    <aside class="side-shelf" id="sideShelf">
-      <div class="shelf-header">
-        <span class="shelf-title">📦 Parked Shelf</span>
-        <span class="shelf-count" id="shelfCount">0</span>
+    <!-- COLLAPSIBLE PARKED SHELF SIDEBAR -->
+    <aside class="side-shelf" id="sideShelf" aria-label="Parked Shelf">
+      <div class="shelf-inner">
+        <div class="shelf-header">
+          <span class="shelf-title">
+            <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
+            <span>Parked Shelf</span>
+          </span>
+          <div class="shelf-header-actions">
+            <span class="shelf-count" id="shelfCount">0</span>
+            <button type="button" class="icon-ghost-btn" id="collapseShelfBtn" title="Hide Parked Shelf" aria-label="Hide Parked Shelf">
+              <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="shelf-items" id="shelfItems">
+          <div class="shelf-empty">Park any tile to hold its live session off-stage.</div>
+        </div>
       </div>
-      <div class="shelf-items" id="shelfItems">
-        <div class="shelf-empty">Click 📦 on any tile to put it on hold here</div>
+    </aside>
+
+    <!-- COMPACT COLLAPSIBLE ACTIVITY LOG DRAWER (RIGHT EDGE) -->
+    <aside class="activity-drawer collapsed" id="activityDrawer" aria-label="Live Activity Log">
+      <button type="button" class="activity-edge-toggle" id="activityToggleBtn" title="Expand Activity Log">
+        <span class="activity-edge-icon">
+          <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        </span>
+        <span class="activity-edge-label">Log</span>
+        <span class="activity-edge-count" id="activityEdgeCount">0</span>
+      </button>
+      <div class="activity-panel">
+        <div class="activity-header">
+          <div class="activity-title-wrap">
+            <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span class="activity-title">Activity</span>
+            <span class="shelf-count" id="activityCount">0</span>
+          </div>
+          <div class="activity-header-actions">
+            <button type="button" class="activity-mini-btn" id="clearActivityBtn" title="Clear log">Clear</button>
+            <button type="button" class="icon-ghost-btn" id="collapseActivityBtn" title="Collapse drawer" aria-label="Collapse drawer">
+              <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="activity-feed" id="activityFeed">
+          <div class="activity-empty">Read and filled actions stream here.</div>
+        </div>
       </div>
     </aside>
   </div>
 
-  <!-- CROSS-TILE SYNC & CONFLICT HUD BANNER -->
-  <footer class="conflict-hud" id="conflictHud">
-    <div class="hud-left">
-      <span class="hud-badge green" id="hudBadge">● LIVE SYNC</span>
-      <span class="hud-text" id="hudMessage">Ready. Spawn tiles to activate cross-site intelligence.</span>
+  <!-- SEARCH-TO-UPLOAD FROSTED GLASS MODAL -->
+  <div class="modal-backdrop hidden" id="fileSearchModal" role="dialog" aria-modal="true" aria-labelledby="fileSearchTitle">
+    <div class="frosted-modal">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <span class="modal-icon">📁</span>
+          <div>
+            <h3 id="fileSearchTitle">Search Local Documents</h3>
+            <p class="modal-subtitle">Filter sample files by content (e.g. "sem 6 grades") and attach to the active tile.</p>
+          </div>
+        </div>
+        <button type="button" class="icon-ghost-btn" id="closeFileSearchBtn" title="Close modal" aria-label="Close modal">
+          <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-search-row">
+        <input type="text" id="fileSearchInput" autocomplete="off" placeholder='Search inside files (e.g. "sem 6 grades", "id_proof", "MacBook")...' />
+        <label class="device-upload-btn" title="Choose a local file from your device">
+          <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>Browse</span>
+          <input type="file" id="deviceFileInput" hidden />
+        </label>
+      </div>
+
+      <div class="modal-quick-queries" id="fileQuickQueries">
+        <span class="toolbar-label">QUICK FILTERS</span>
+        <button type="button" class="size-chip quick-file-chip" data-query="sem 6 grades">sem 6 grades</button>
+        <button type="button" class="size-chip quick-file-chip" data-query="id_proof">id_proof</button>
+        <button type="button" class="size-chip quick-file-chip" data-query="arrival 16:15">arrival 16:15</button>
+        <button type="button" class="size-chip quick-file-chip" data-query="React">React</button>
+      </div>
+
+      <div class="file-search-results" id="fileSearchResults"></div>
     </div>
-    <div class="hud-right">
-      <span class="hud-meta">💡 Drag header to move • Drag ↘ corner to resize • Toggle 💻 Desktop / 📱 Phone • 💳 Jump for checkout</span>
+  </div>
+
+  <!-- FLOATING PROACTIVE COPILOT DOCK -->
+  <footer class="copilot-dock hidden" id="copilotDock">
+    <div class="copilot-banners" id="copilotBanners" aria-live="polite"></div>
+    <div class="copilot-bar">
+      <div class="hud-left">
+        <span class="hud-badge green" id="hudBadge">
+          <span class="badge-dot"></span>
+          <span>STANDBY</span>
+        </span>
+        <span class="hud-text" id="hudMessage">Ready. Type a goal or open up to 10 tabs side-by-side.</span>
+      </div>
+      <div class="tile-rail" id="tileRail" aria-label="Open browser tab cards"></div>
+      <div class="hud-right">
+        <button type="button" class="checkout-flash-pill hidden" id="checkoutFlashBtn" title="Jump to authentic native Chrome tab for payment">
+          <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Pay on Official Tab</span>
+        </button>
+        <span class="hud-meta">Approve-only · Never auto-submits</span>
+      </div>
     </div>
   </footer>
 
+  <script src="silk-bg.js"></script>
   <script src="cockpit.js"></script>
 </body>
 </html>
