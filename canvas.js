@@ -500,18 +500,21 @@ class TileInstance {
       const ratioX = (e.clientX - rect.left) / rect.width;
       const ratioY = (e.clientY - rect.top) / rect.height;
 
-      port.postMessage({
-        type: "TOUCH_EVENT",
-        tileId: this.id,
-        touchType: "touchStart",
-        touchPoints: [{ ratioX, ratioY }]
-      });
+      if (this.mode !== "desktop") {
+        port.postMessage({
+          type: "TOUCH_EVENT",
+          tileId: this.id,
+          touchType: "touchStart",
+          touchPoints: [{ ratioX, ratioY }]
+        });
+      }
     });
 
     window.addEventListener("pointermove", (e) => {
       if (!isPointerDown) return;
       const dist = Math.hypot(e.clientX - startX, e.clientY - startY);
       if (dist > 5) wasDragging = true;
+      if (this.mode === "desktop") return;
 
       const rect = this.canvas.getBoundingClientRect();
       const ratioX = (e.clientX - rect.left) / rect.width;
