@@ -2107,12 +2107,24 @@ if (deviceFileInput) {
 // ============================================================
 let analyzeSeq = 0;
 let pendingManualAnalyze = false;
+const vaultDocPageState = new Map(); // docName -> { page, totalPages, text }
+
+window.addEventListener("message", (ev) => {
+  const d = ev.data;
+  if (d && d.type === "VAULT_DOC_PAGE" && d.name) {
+    vaultDocPageState.set(d.name, {
+      page: d.page || 1,
+      totalPages: d.totalPages || 1,
+      text: String(d.text || "")
+    });
+  }
+});
 
 async function analyzeTilesSnapshot(snapshotTiles) {
   if (!Array.isArray(snapshotTiles)) snapshotTiles = [];
   const mergedTiles = [...snapshotTiles];
 
-  // Include any open local Vault document tiles so Gemini reads the exact doc open beside ChatGPT
+  // Include any open local Vault document tiles using the EXACT active page the user is viewing
   for (const [tId, tile] of tiles.entries()) {
     if (!tile.isLocalDoc) continue;
     if (mergedTiles.some((t) => t.tileId === tId)) continue;
@@ -2121,19 +2133,26 @@ async function analyzeTilesSnapshot(snapshotTiles) {
       const u = new URL(tile.url);
       docName = u.searchParams.get("name") || docName;
     } catch (_) {}
-    let docText = "";
-    try {
-      const r = await fetch(`${HELPER_BASE_URL}/docs/search?q=${encodeURIComponent(docName)}`);
-      if (r.ok) {
-        const d = await r.json();
-        const match = (d.files || []).find((f) => f.name === docName);
-        if (match) docText = match.snippet || "";
-      }
-    } catch (_) {}
+
+    const pageState = vaultDocPageState.get(docName);
+    let docText = pageState && pageState.text ? pageState.text : "";
+    const pageLabel = pageState && pageState.totalPages > 1 ? ` (Page ${pageState.page} of ${pageState.totalPages})` : "";
+
+    if (!docText) {
+      try {
+        const r = await fetch(`${HELPER_BASE_URL}/docs/search?q=${encodeURIComponent(docName)}`);
+        if (r.ok) {
+          const d = await r.json();
+          const match = (d.files || []).find((f) => f.name === docName);
+          if (match) docText = match.snippet || "";
+        }
+      } catch (_) {}
+    }
+
     mergedTiles.push({
       tileId: tId,
       url: tile.url,
-      title: `Open Document: ${docName}`,
+      title: `Open Document: ${docName}${pageLabel}`,
       text: docText.slice(0, 2400),
       inputs: [],
       actions: []

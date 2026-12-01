@@ -1,8 +1,10 @@
 const path = require("path");
+const fs = require("fs");
 require("dotenv").config({ path: path.join(__dirname, ".env") });
 
 const express = require("express");
 const cors = require("cors");
+const pdfParse = require("pdf-parse");
 const { SafeFolderStore } = require("./files");
 const {
   analyzeWorkspace,
@@ -218,8 +220,28 @@ app.get("/docs/raw", (req, res) => {
   return res.sendFile(matched.path);
 });
 
-// Serve a clean HTML viewer page so PDFs, images & text render reliably inside CDP tiles and stay readable by Gemini
-app.get("/docs/view", (req, res) => {
+const pdfPagesCache = new Map();
+
+async function getPdfPages(filePath) {
+  if (pdfPagesCache.has(filePath)) return pdfPagesCache.get(filePath);
+  const pages = [];
+  try {
+    const buf = fs.readFileSync(filePath);
+    await pdfParse(buf, {
+      pagerender: async (pageData) => {
+        const tc = await pageData.getTextContent();
+        const text = tc.items.map((it) => it.str).join(" ").replace(/\s+/g, " ").trim();
+        pages.push(text);
+        return text;
+      }
+    });
+  } catch (_) {}
+  if (pages.length > 0) pdfPagesCache.set(filePath, pages);
+  return pages;
+}
+
+// Serve a clean HTML viewer page so PDFs, images & text render reliably inside CDP tiles and stay page-aware for Gemini
+app.get("/docs/view", async (req, res) => {
   const name = String(req.query.name || "").trim();
   const reqPath = String(req.query.path || "").trim();
   let matched = null;
@@ -249,6 +271,8 @@ app.get("/docs/view", (req, res) => {
   const rawUrl = `/docs/raw?name=${encodeURIComponent(matched.name)}`;
   const isImg = [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext);
   const isPdf = ext === ".pdf";
+  const pages = isPdf ? await getPdfPages(matched.path) : [matched.text || matched.snippet || ""];
+  const safePagesJson = JSON.stringify(pages.length ? pages : [matched.text || ""]).replace(/<\//g, "<\\/");
 
   const factsHtml = (matched.fields || [])
     .map((f) => `<span class="pill"><b>${esc(f.key)}:</b> ${esc(f.value)}</span>`)
@@ -258,23 +282,58 @@ app.get("/docs/view", (req, res) => {
 <html lang="en"><head><meta charset="utf-8"><title>${esc(matched.name)} — MirrorCanvas Vault</title>
 <style>
   body{margin:0;background:#0f172a;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}
-  header{padding:12px 16px;background:#1e293b;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center}
-  header h1{margin:0;font-size:15px}
+  header{padding:10px 14px;background:#1e293b;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  header h1{margin:0;font-size:14px}
+  .pager{display:flex;align-items:center;gap:6px}
+  .pager button{background:#334155;color:#fff;border:1px solid #475569;border-radius:6px;padding:4px 9px;cursor:pointer;font-size:12px}
+  .pager button:hover{background:#475569}
+  .pager input{width:44px;text-align:center;background:#0f172a;color:#fff;border:1px solid #475569;border-radius:6px;padding:3px;font-size:12px}
   .badge{font-size:11px;padding:3px 8px;border-radius:999px;background:#0ea5e933;color:#38bdf8;border:1px solid #38bdf855}
-  .facts{padding:10px 16px;display:flex;flex-wrap:wrap;gap:6px;background:#111827;border-bottom:1px solid #1f2937}
-  .pill{font-size:12px;padding:4px 9px;border-radius:8px;background:#1e293b;border:1px solid #334155}
-  main{flex:1;overflow:auto;padding:16px}
+  .facts{padding:8px 14px;display:flex;flex-wrap:wrap;gap:6px;background:#111827;border-bottom:1px solid #1f2937}
+  .pill{font-size:12px;padding:3px 8px;border-radius:8px;background:#1e293b;border:1px solid #334155}
+  main{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
   img{max-width:100%;border-radius:10px;display:block;margin:0 auto;box-shadow:0 10px 30px #0008}
-  embed{width:100%;height:72vh;border-radius:8px;border:1px solid #334155;background:#fff;margin-bottom:14px}
-  pre{white-space:pre-wrap;word-break:break-word;font-family:inherit;line-height:1.55;font-size:13px;background:#1e293b;padding:14px;border-radius:10px;border:1px solid #334155}
+  iframe.pdf-frame{width:100%;height:70vh;border-radius:8px;border:1px solid #334155;background:#fff}
+  pre{white-space:pre-wrap;word-break:break-word;font-family:inherit;line-height:1.5;font-size:12.5px;background:#1e293b;padding:12px;border-radius:10px;border:1px solid #334155;margin:0}
 </style></head><body>
-  <header><h1>📄 ${esc(matched.name)}</h1><span class="badge">Safe Vault · On-Device</span></header>
+  <header>
+    <h1>📄 ${esc(matched.name)}</h1>
+    ${isPdf && pages.length > 1 ? `<div class="pager"><button id="prevBtn">◀ Prev</button><span style="font-size:12px">Page</span><input id="pageInput" type="number" min="1" max="${pages.length}" value="1" /><span style="font-size:12px">/ ${pages.length}</span><button id="nextBtn">Next ▶</button></div>` : ""}
+    <span class="badge">Safe Vault · Page-Aware</span>
+  </header>
   ${factsHtml ? `<div class="facts">${factsHtml}</div>` : ""}
   <main>
     ${isImg ? `<img src="${rawUrl}" alt="${esc(matched.name)}" />` : ""}
-    ${isPdf ? `<embed src="${rawUrl}" type="application/pdf" />` : ""}
-    ${matched.text ? `<pre>${esc(matched.text.slice(0, 8000))}</pre>` : ""}
+    ${isPdf ? `<iframe id="pdfFrame" class="pdf-frame" src="${rawUrl}#page=1"></iframe>` : ""}
+    <pre id="pageTextBox"></pre>
   </main>
+  <script>
+    const DOC_NAME = ${JSON.stringify(matched.name)};
+    const RAW_URL = ${JSON.stringify(rawUrl)};
+    const PAGES = ${safePagesJson};
+    let curPage = 1;
+    const pdfFrame = document.getElementById("pdfFrame");
+    const pageTextBox = document.getElementById("pageTextBox");
+    const pageInput = document.getElementById("pageInput");
+
+    function setPage(p) {
+      curPage = Math.max(1, Math.min(PAGES.length, Number(p) || 1));
+      if (pageInput) pageInput.value = curPage;
+      if (pdfFrame) pdfFrame.src = RAW_URL + "#page=" + curPage;
+      const txt = PAGES[curPage - 1] || "";
+      if (pageTextBox) pageTextBox.textContent = "Page " + curPage + " text:\\n" + txt;
+      try {
+        window.parent.postMessage({ type: "VAULT_DOC_PAGE", name: DOC_NAME, page: curPage, totalPages: PAGES.length, text: txt }, "*");
+      } catch (_) {}
+    }
+
+    const prevBtn = document.getElementById("prevBtn");
+    const nextBtn = document.getElementById("nextBtn");
+    if (prevBtn) prevBtn.onclick = () => setPage(curPage - 1);
+    if (nextBtn) nextBtn.onclick = () => setPage(curPage + 1);
+    if (pageInput) pageInput.onchange = () => setPage(pageInput.value);
+    setPage(1);
+  </script>
 </body></html>`);
 });
 
