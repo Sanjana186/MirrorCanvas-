@@ -2106,6 +2106,7 @@ if (deviceFileInput) {
 // CROSS-TAB AI COPILOT (TILES_SNAPSHOT -> POST /analyze)
 // ============================================================
 let analyzeSeq = 0;
+let pendingManualAnalyze = false;
 
 async function analyzeTilesSnapshot(snapshotTiles) {
   if (!Array.isArray(snapshotTiles)) snapshotTiles = [];
@@ -2140,6 +2141,8 @@ async function analyzeTilesSnapshot(snapshotTiles) {
   }
 
   if (mergedTiles.length === 0) return;
+  const isManual = pendingManualAnalyze;
+  pendingManualAnalyze = false;
   const seq = ++analyzeSeq;
 
   try {
@@ -2149,7 +2152,8 @@ async function analyzeTilesSnapshot(snapshotTiles) {
       body: JSON.stringify({
         goal: currentGoal,
         tiles: mergedTiles,
-        approvedDocsOnly: true
+        approvedDocsOnly: true,
+        manual: isManual
       })
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -2848,6 +2852,7 @@ if (analyzeNowBtn) {
     }
     setHudBadge("amber", "ANALYZING...");
     hudMessage.textContent = "Reading open tiles with Gemini...";
+    pendingManualAnalyze = true;
     port.postMessage({ type: "EXTRACT_ALL_TILES" });
     logActivity("AI", "Triggered manual cross-tab analysis");
   };
