@@ -216,6 +216,16 @@ const clearActivityBtn = document.getElementById("clearActivityBtn");
 const activityFeed = document.getElementById("activityFeed");
 const activityCount = document.getElementById("activityCount");
 const activityEdgeCount = document.getElementById("activityEdgeCount");
+const quickFillBtn = document.getElementById("quickFillBtn");
+const quickFillCount = document.getElementById("quickFillCount");
+const quickFillTray = document.getElementById("quickFillTray");
+const quickFillTarget = document.getElementById("quickFillTarget");
+const quickFillPills = document.getElementById("quickFillPills");
+const quickFillRefreshBtn = document.getElementById("quickFillRefreshBtn");
+const quickFillCloseBtn = document.getElementById("quickFillCloseBtn");
+const pinnedStampsDock = document.getElementById("pinnedStampsDock");
+const pinnedStamps = new Map(); // stampId -> { id, kind, sourceTileId, crop, canvas, ctx, dotEl, metricValEl }
+let quickFillFacts = [];
 
 // Active Tiles, Parked Shelf & Cross-Tab Copilot State
 const tiles = new Map(); // tileId -> TileInstance
@@ -288,6 +298,7 @@ class TileInstance {
     this.width = initialMode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width;
     this.height = initialMode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height;
     this.manualResized = false;
+    this.hasInitialSize = false;
 
     // DOM Elements
     this.card = document.createElement("div");
@@ -305,6 +316,7 @@ class TileInstance {
             <span class="tile-title" title="${initialUrl}">${domain}</span>
           </div>
           <div class="tile-top-actions">
+            <button class="tile-btn pin-btn" title="Cut & Stamp: Drag to pin a live cropped widget or pin a key metric card"><span>📌 Pin</span></button>
             <button class="tile-btn park-btn" title="Park to Side Shelf (Put on hold)">${ICONS.archive}<span>Park</span></button>
             <button class="tile-btn jump-btn" title="Bring native Chrome tab to front">${ICONS.externalLink}<span>Jump</span></button>
             <button class="tile-btn close-btn" title="Close tile" aria-label="Close tile">${ICONS.x}</button>
@@ -327,6 +339,7 @@ class TileInstance {
             </div>
           </div>
         </div>
+        <div class="tile-drag-strip" title="Drag any snippet chip onto another tile to paste"></div>
       </div>
       <div class="canvas-container">
         ${this.isLocalDoc ? `<iframe src="${initialUrl}" style="width:100%;height:100%;border:0;background:#0f172a;display:block;position:relative;z-index:2;"></iframe>` : ""}
@@ -335,16 +348,38 @@ class TileInstance {
           <div class="spinner"></div>
           <p>Connecting CDP stream...</p>
         </div>
+        <div class="tile-crop-overlay hidden">
+          <div class="tile-crop-toolbar">
+            <span class="tile-crop-prompt">✂️ Drag across region to cut &amp; pin static stamp</span>
+            <div class="tile-crop-actions">
+              <button type="button" class="tile-crop-metric-btn">📌 Pin Key Metric</button>
+              <button type="button" class="tile-crop-cancel-btn">Cancel</button>
+            </div>
+          </div>
+          <div class="tile-crop-box hidden"></div>
+        </div>
+        <div class="tile-drop-overlay hidden"><span class="tile-drop-hint">📥 Drop on input box to Paste • Hold Shift for Paste + Enter ↵</span></div>
+        <div class="tile-nudge-slot hidden" role="status" aria-live="polite"></div>
         <div class="resize-handle" title="Click & drag corner to resize freely"></div>
       </div>
     `;
 
     this.header = this.card.querySelector(".tile-header");
+    this.dragStrip = this.card.querySelector(".tile-drag-strip");
+    this.canvasContainer = this.card.querySelector(".canvas-container");
     this.canvas = this.card.querySelector("canvas");
     this.ctx = this.canvas.getContext("2d");
     this.loader = this.card.querySelector(".loader-overlay");
+    this.cropOverlay = this.card.querySelector(".tile-crop-overlay");
+    this.cropBox = this.card.querySelector(".tile-crop-box");
+    this.cropMetricBtn = this.card.querySelector(".tile-crop-metric-btn");
+    this.cropCancelBtn = this.card.querySelector(".tile-crop-cancel-btn");
+    this.dropOverlay = this.card.querySelector(".tile-drop-overlay");
+    this.dropHint = this.card.querySelector(".tile-drop-hint");
+    this.nudgeSlot = this.card.querySelector(".tile-nudge-slot");
     this.btnPhone = this.card.querySelector(".btn-phone");
     this.btnDesktop = this.card.querySelector(".btn-desktop");
+    this.pinBtn = this.card.querySelector(".pin-btn");
     this.parkBtn = this.card.querySelector(".park-btn");
     this.jumpBtn = this.card.querySelector(".jump-btn");
     this.closeBtn = this.card.querySelector(".close-btn");
@@ -362,6 +397,9 @@ class TileInstance {
     this.bindEvents();
     this.initHeaderDrag();
     this.initCornerResize();
+    this.initCropTool();
+    this.initDropTarget();
+    this.updateDragChips();
   }
 
   getDomain(urlStr) {
@@ -373,8 +411,42 @@ class TileInstance {
     }
   }
 
+  drawCurrentImage() {
+    if (!this.img || !this.img.complete || !this.img.naturalWidth || !this.img.naturalHeight) return;
+    const nw = this.img.naturalWidth;
+    const nh = this.img.naturalHeight;
+    this.ctx.clearRect(0, 0, this.width, this.height);
+    if (this.mode === "desktop") {
+      this.ctx.drawImage(this.img, 0, 0, this.width, this.height);
+    } else {
+      const targetAspect = this.width / this.height;
+      const frameAspect = nw / nh;
+      if (frameAspect > targetAspect * 1.05) {
+        const sourceW = Math.round(nh * targetAspect);
+        this.ctx.drawImage(this.img, 0, 0, sourceW, nh, 0, 0, this.width, this.height);
+      } else {
+        this.ctx.drawImage(this.img, 0, 0, this.width, this.height);
+      }
+    }
+  }
+
   setSize(w, h, mode, { showLoader = true, manual = true } = {}) {
     const targetMode = mode || (w > 550 ? "desktop" : "mobile");
+    const headerH = this.header ? this.header.offsetHeight || 96 : 96;
+
+    // Avoid wiping <canvas> bitmap or firing redundant SET_VIEWPORT on minor UI banner/tray height shifts
+    if (
+      this.hasInitialSize &&
+      !manual &&
+      this.mode === targetMode &&
+      Math.abs(this.width - w) <= 2 &&
+      Math.abs(this.height - h) <= 36
+    ) {
+      this.card.style.height = `${this.height + headerH}px`;
+      return;
+    }
+
+    this.hasInitialSize = true;
     this.mode = targetMode;
     this.width = w;
     this.height = h;
@@ -382,7 +454,6 @@ class TileInstance {
       this.manualResized = true;
     }
 
-    const headerH = this.header ? this.header.offsetHeight || 74 : 74;
     this.card.style.width = `${w}px`;
     this.card.style.height = `${h + headerH}px`;
 
@@ -396,8 +467,11 @@ class TileInstance {
       if (this.btnDesktop) this.btnDesktop.classList.remove("active");
     }
 
-    this.canvas.width = w;
-    this.canvas.height = h;
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+      this.drawCurrentImage();
+    }
 
     if (this.isLocalDoc) return;
 
@@ -456,6 +530,18 @@ class TileInstance {
       e.stopPropagation();
       this.setSize(WIDE_VIEWPORT.width, WIDE_VIEWPORT.height, "desktop");
     };
+
+    // Cut & Stamp (Pin live cropped region or key metric widget)
+    if (this.pinBtn) {
+      this.pinBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (this.isLocalDoc || e.shiftKey) {
+          createMetricStamp(this.id);
+          return;
+        }
+        this.setCropMode(!this.isCropping);
+      };
+    }
 
     // Park to Shelf
     this.parkBtn.onclick = (e) => {
@@ -581,12 +667,16 @@ class TileInstance {
 
     // Keyboard Relay
     this.canvas.addEventListener("keydown", (e) => {
+      if (["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(e.key)) return;
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "v" || e.key.toLowerCase() === "c")) return;
       if (["Backspace", "Tab", " ", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
         e.preventDefault();
       }
 
       const isPrintable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
+      if (isPrintable) {
+        e.preventDefault();
+      }
 
       port.postMessage({
         type: "KEY",
@@ -615,8 +705,8 @@ class TileInstance {
     let startY = 0;
 
     this.header.addEventListener("mousedown", (e) => {
-      // Don't drag if clicking buttons
-      if (e.target.closest("button")) return;
+      // Don't drag tile window if clicking buttons or draggable snippet chips
+      if (e.target.closest("button") || e.target.closest(".tile-drag-chip")) return;
       isDragging = true;
       setFocusedTile(this.id);
 
@@ -693,29 +783,339 @@ class TileInstance {
     });
   }
 
+  setCropMode(enabled) {
+    this.isCropping = Boolean(enabled);
+    if (this.pinBtn) this.pinBtn.classList.toggle("active", this.isCropping);
+    if (this.cropOverlay) this.cropOverlay.classList.toggle("hidden", !this.isCropping);
+    if (this.cropBox) this.cropBox.classList.add("hidden");
+  }
+
+  initCropTool() {
+    this.isCropping = false;
+    if (!this.cropOverlay) return;
+
+    if (this.cropMetricBtn) {
+      this.cropMetricBtn.onclick = (e) => {
+        e.stopPropagation();
+        this.setCropMode(false);
+        createMetricStamp(this.id);
+      };
+    }
+    if (this.cropCancelBtn) {
+      this.cropCancelBtn.onclick = (e) => {
+        e.stopPropagation();
+        this.setCropMode(false);
+      };
+    }
+
+    let draggingCrop = false;
+    let startX = 0;
+    let startY = 0;
+
+    this.cropOverlay.addEventListener("mousedown", (e) => {
+      if (e.target.closest(".tile-crop-toolbar")) return;
+      e.stopPropagation();
+      e.preventDefault();
+      draggingCrop = true;
+      const rect = this.cropOverlay.getBoundingClientRect();
+      startX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+      startY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+
+      if (this.cropBox) {
+        this.cropBox.style.left = `${startX}px`;
+        this.cropBox.style.top = `${startY}px`;
+        this.cropBox.style.width = "0px";
+        this.cropBox.style.height = "0px";
+        this.cropBox.classList.remove("hidden");
+      }
+
+      const onMove = (ev) => {
+        if (!draggingCrop) return;
+        const r = this.cropOverlay.getBoundingClientRect();
+        const curX = Math.max(0, Math.min(r.width, ev.clientX - r.left));
+        const curY = Math.max(0, Math.min(r.height, ev.clientY - r.top));
+        const x = Math.min(startX, curX);
+        const y = Math.min(startY, curY);
+        const w = Math.abs(curX - startX);
+        const h = Math.abs(curY - startY);
+        if (this.cropBox) {
+          this.cropBox.style.left = `${x}px`;
+          this.cropBox.style.top = `${y}px`;
+          this.cropBox.style.width = `${w}px`;
+          this.cropBox.style.height = `${h}px`;
+        }
+      };
+
+      const onUp = (ev) => {
+        if (!draggingCrop) return;
+        draggingCrop = false;
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+
+        const r = this.cropOverlay.getBoundingClientRect();
+        const curX = Math.max(0, Math.min(r.width, ev.clientX - r.left));
+        const curY = Math.max(0, Math.min(r.height, ev.clientY - r.top));
+        const x = Math.min(startX, curX);
+        const y = Math.min(startY, curY);
+        const w = Math.abs(curX - startX);
+        const h = Math.abs(curY - startY);
+
+        this.setCropMode(false);
+        if (w >= 24 && h >= 20 && r.width > 0 && r.height > 0) {
+          createCropStamp(this.id, {
+            rx: x / r.width,
+            ry: y / r.height,
+            rw: w / r.width,
+            rh: h / r.height
+          });
+        }
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  }
+
+  // Build draggable snippet chips from current tile context (Title, Price/Time, URL)
+  updateDragChips() {
+    if (!this.dragStrip) return;
+    const ctx = tileContexts.get(this.id) || {};
+    const domain = this.getDomain(this.url || "");
+    const rawTitle = String(ctx.title || "")
+      .replace(/\s*[-|:]\s*(amazon|flipkart|croma|booking|wikipedia|reddit|youtube).*$/i, "")
+      .trim();
+    const cleanTitle = rawTitle || domain;
+    const text = String(ctx.text || "");
+
+    const snippets = [];
+    if (cleanTitle) {
+      snippets.push({
+        display: cleanTitle.slice(0, 34) + (cleanTitle.length > 34 ? "…" : ""),
+        value: cleanTitle,
+        label: "Title"
+      });
+    }
+
+    const priceMatch = text.match(/(?:₹|Rs\.?\s*)[\d,]{2,9}/i);
+    if (priceMatch) {
+      snippets.push({
+        display: priceMatch[0].replace(/\s+/g, " ").trim(),
+        value: priceMatch[0].replace(/\s+/g, " ").trim(),
+        label: "Price"
+      });
+    }
+
+    const timeMatch = text.match(/\b\d{1,2}:\d{2}\s*(?:AM|PM|am|pm)?\b/);
+    if (timeMatch && !priceMatch) {
+      snippets.push({
+        display: timeMatch[0].trim(),
+        value: timeMatch[0].trim(),
+        label: "Time"
+      });
+    }
+
+    if (this.url && !this.isLocalDoc) {
+      snippets.push({
+        display: "🔗 URL",
+        value: this.url,
+        label: "URL"
+      });
+    }
+
+    this.dragStrip.innerHTML = `<span class="toolbar-label">DRAG:</span>`;
+    for (const item of snippets) {
+      const chip = document.createElement("span");
+      chip.className = "tile-drag-chip";
+      chip.draggable = true;
+      chip.title = `Drag "${item.value}" onto another tile to paste (hold Shift on drop to press Enter)`;
+      chip.innerHTML = `<span class="tile-drag-grip">⠿</span><span>${escapeHtml(item.display)}</span>`;
+
+      chip.addEventListener("dragstart", (e) => {
+        e.stopPropagation();
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "copy";
+          e.dataTransfer.setData("text/plain", item.value);
+          e.dataTransfer.setData(
+            "application/x-mc-snippet",
+            JSON.stringify({ text: item.value, label: item.label, from: domain, sourceTileId: this.id })
+          );
+        }
+        document.body.classList.add("mc-dragging-snippet");
+      });
+
+      chip.addEventListener("dragend", () => {
+        document.body.classList.remove("mc-dragging-snippet");
+      });
+
+      this.dragStrip.appendChild(chip);
+    }
+  }
+
+  showDropEnterPrompt(droppedText) {
+    if (!this.nudgeSlot) return;
+    const shortVal = droppedText.length > 26 ? droppedText.slice(0, 26) + "…" : droppedText;
+    this.nudgeSlot.innerHTML = "";
+
+    const pill = document.createElement("div");
+    pill.className = "tile-nudge-pill";
+    pill.innerHTML = `
+      <span class="tile-nudge-text">📥 Pasted "${escapeHtml(shortVal)}"</span>
+      <button type="button" class="tile-nudge-action-btn">↵ Enter</button>
+      <button type="button" class="tile-nudge-dismiss-btn" title="Dismiss" aria-label="Dismiss">${ICONS.x}</button>
+    `;
+
+    ["pointerdown", "mousedown", "click"].forEach((evt) => {
+      pill.addEventListener(evt, (ev) => ev.stopPropagation());
+    });
+
+    pill.querySelector(".tile-nudge-action-btn").onclick = (ev) => {
+      ev.stopPropagation();
+      if (this.canvas) this.canvas.focus({ preventScroll: true });
+      port.postMessage({
+        type: "KEY",
+        tileId: this.id,
+        key: "Enter",
+        code: "Enter",
+        keyCode: 13
+      });
+      logActivity("FILLED", `Sent Enter ↵ on ${this.getDomain(this.url)} after drop`);
+      evaluateProactiveCopilot();
+    };
+
+    pill.querySelector(".tile-nudge-dismiss-btn").onclick = (ev) => {
+      ev.stopPropagation();
+      evaluateProactiveCopilot();
+    };
+
+    this.nudgeSlot.appendChild(pill);
+    this.nudgeSlot.classList.remove("hidden");
+
+    clearTimeout(this._dropPillTimer);
+    this._dropPillTimer = setTimeout(() => {
+      if (this.nudgeSlot && this.nudgeSlot.contains(pill)) {
+        evaluateProactiveCopilot();
+      }
+    }, 5500);
+  }
+
+  // Cross-Site Drop Target (accepts Pocket pills, Tile snippet chips, or any dragged text)
+  initDropTarget() {
+    let dragDepth = 0;
+
+    const clearHover = () => {
+      dragDepth = 0;
+      this.card.classList.remove("drop-hover");
+      if (this.dropOverlay) {
+        this.dropOverlay.classList.add("hidden");
+        this.dropOverlay.classList.remove("shift-enter");
+      }
+    };
+
+    this.card.addEventListener("dragenter", (e) => {
+      const types = Array.from(e.dataTransfer?.types || []);
+      if (!types.includes("text/plain") && !types.includes("application/x-mc-snippet")) return;
+      e.preventDefault();
+      dragDepth += 1;
+      this.card.classList.add("drop-hover");
+      if (this.dropOverlay && !this.isLocalDoc) {
+        this.dropOverlay.classList.remove("hidden");
+      }
+    });
+
+    this.card.addEventListener("dragover", (e) => {
+      const types = Array.from(e.dataTransfer?.types || []);
+      if (!types.includes("text/plain") && !types.includes("application/x-mc-snippet")) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+
+      if (this.dropOverlay && this.dropHint && !this.isLocalDoc) {
+        this.dropOverlay.classList.remove("hidden");
+        this.dropOverlay.classList.toggle("shift-enter", Boolean(e.shiftKey));
+        this.dropHint.textContent = e.shiftKey
+          ? "⚡ Release to Paste + Press Enter ↵"
+          : "📥 Drop on input box to Paste • Hold Shift for Paste + Enter ↵";
+      }
+    });
+
+    this.card.addEventListener("dragleave", () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) clearHover();
+    });
+
+    this.card.addEventListener("drop", (e) => {
+      const rawCustom = e.dataTransfer?.getData("application/x-mc-snippet") || "";
+      const plainText = e.dataTransfer?.getData("text/plain") || "";
+      clearHover();
+      document.body.classList.remove("mc-dragging-snippet");
+
+      let meta = null;
+      if (rawCustom) {
+        try {
+          meta = JSON.parse(rawCustom);
+        } catch (_) {}
+      }
+
+      const droppedText = String((meta && meta.text) || plainText || "").trim();
+      if (!droppedText) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (this.isLocalDoc) return;
+
+      const sendEnter = Boolean(e.shiftKey);
+      setFocusedTile(this.id);
+
+      // Focus the exact input/search box under the drop coordinates first
+      if (this.canvas) {
+        const rect = this.canvas.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const ratioX = Math.max(0.02, Math.min(0.98, (e.clientX - rect.left) / rect.width));
+          const ratioY = Math.max(0.02, Math.min(0.98, (e.clientY - rect.top) / rect.height));
+          port.postMessage({ type: "CLICK", tileId: this.id, ratioX, ratioY });
+        }
+        this.canvas.focus({ preventScroll: true });
+      }
+
+      const domain = this.getDomain(this.url);
+      const fromSource = (meta && meta.from) || "Selection";
+      const shortPreview = droppedText.length > 34 ? droppedText.slice(0, 34) + "…" : droppedText;
+
+      setTimeout(() => {
+        port.postMessage({ type: "INSERT_TEXT", tileId: this.id, text: droppedText });
+
+        if (sendEnter) {
+          setTimeout(() => {
+            port.postMessage({
+              type: "KEY",
+              tileId: this.id,
+              key: "Enter",
+              code: "Enter",
+              keyCode: 13
+            });
+          }, 140);
+          logActivity("FILLED", `Cross-Site Drop (${fromSource} → ${domain}): "${shortPreview}" + Enter ↵`);
+          setHudBadge("green", "DROPPED + ENTER");
+          hudMessage.textContent = `Dropped "${shortPreview}" into ${domain} and pressed Enter.`;
+        } else {
+          this.showDropEnterPrompt(droppedText);
+          logActivity("FILLED", `Cross-Site Drop (${fromSource} → ${domain}): "${shortPreview}"`);
+          setHudBadge("green", "SNIPPET DROPPED");
+          hudMessage.textContent = `Dropped "${shortPreview}" into ${domain} (click ↵ Enter on tile if searching).`;
+        }
+        syncCopilotDockVisibility();
+
+        setTimeout(() => {
+          port.postMessage({ type: "SET_ACTIVE_TILE", tileId: this.id });
+        }, 520);
+      }, 130);
+    });
+  }
+
   // Frame Renderer with dynamic aspect ratio blitting
   renderFrame(base64Data, metadata) {
     this.loader.style.display = "none";
     this.img.onload = () => {
-      this.ctx.clearRect(0, 0, this.width, this.height);
-      const nw = this.img.naturalWidth;
-      const nh = this.img.naturalHeight;
-
-      if (this.mode === "desktop") {
-        // Desktop view: draw full frame directly
-        this.ctx.drawImage(this.img, 0, 0, this.width, this.height);
-      } else {
-        // Mobile view: crop out horizontal padding if Chromium captures wide host window
-        const targetAspect = this.width / this.height;
-        const frameAspect = nw / nh;
-
-        if (frameAspect > targetAspect * 1.05) {
-          const sourceW = Math.round(nh * targetAspect);
-          this.ctx.drawImage(this.img, 0, 0, sourceW, nh, 0, 0, this.width, this.height);
-        } else {
-          this.ctx.drawImage(this.img, 0, 0, this.width, this.height);
-        }
-      }
+      this.drawCurrentImage();
     };
     this.img.src = "data:image/jpeg;base64," + base64Data;
   }
@@ -770,6 +1170,9 @@ function setFocusedTile(tileId) {
     port.postMessage({ type: "SET_ACTIVE_TILE", tileId });
   }
   renderTileRail();
+  if (typeof updateQuickFillTargetLabel === "function") {
+    updateQuickFillTargetLabel();
+  }
   evaluateProactiveCopilot();
 }
 
@@ -848,6 +1251,9 @@ function destroyTile(tileId) {
   tiles.delete(tileId);
   tileContexts.delete(tileId);
   paymentDetectedTiles.delete(tileId);
+  if (typeof markStampsFrozenForTile === "function") {
+    markStampsFrozenForTile(tileId);
+  }
   if (pendingFileChooser && pendingFileChooser.tileId === tileId) {
     pendingFileChooser = null;
   }
@@ -973,6 +1379,9 @@ function syncCopilotDockVisibility() {
 function updateUIState() {
   const visibleCount = Array.from(tiles.values()).filter((t) => t.card.style.display !== "none").length;
   activeCount.textContent = `${visibleCount} / ${MAX_TILES}`;
+  if (typeof updateQuickFillTargetLabel === "function") {
+    updateQuickFillTargetLabel();
+  }
   renderTileRail();
 
   if (tiles.size === 0) {
@@ -1019,23 +1428,38 @@ function getMockOmniPlan(goalRaw) {
     return { intentLabel: "", suggestions: [] };
   }
 
-  if (/macbook|laptop|iphone|ipad|airpods|gpu|rtx|ssd|monitor|headphone|compare|buy|price|deal/i.test(q)) {
-    const cleanQuery = goal.replace(/^compare\s+/i, "").trim() || goal;
+  if (/pc\s*build|gpu|rtx|radeon|chassis|cabinet|motherboard|psu|ddr5|ssd|monitor|hardware|clearance/i.test(q)) {
+    const cleanQuery = goal.replace(/^(check|build|compare)\s+/i, "").trim() || "RTX 4070";
     const enc = encodeURIComponent(cleanQuery);
-    const isApple = /macbook|iphone|ipad|airpods|apple/i.test(q);
     return {
-      intentLabel: `Multi-Store Compare: ${cleanQuery}`,
+      intentLabel: `PC Build Compatibility: ${cleanQuery}`,
       suggestions: [
-        { label: "Amazon.in", url: `https://www.amazon.in/s?k=${enc}`, badge: "Retail" },
-        { label: "Flipkart", url: `https://www.flipkart.com/search?q=${enc}`, badge: "Retail" },
         {
-          label: isApple ? "Apple Store" : "Croma",
-          url: isApple
-            ? `https://www.apple.com/in/search/${enc}?src=globalnav`
-            : `https://www.croma.com/searchB?q=${enc}%3Arelevance`,
-          badge: "Official"
+          label: "MDComputers GPU",
+          url: `https://mdcomputers.in/index.php?route=product/search&search=${enc}`,
+          badge: "GPU Specs"
         },
-        { label: "Reddit Reviews", url: `https://old.reddit.com/search?q=${enc}`, badge: "Reviews" }
+        {
+          label: "MDComputers Cases",
+          url: "https://mdcomputers.in/index.php?route=product/search&search=ATX%20Cabinet",
+          badge: "Clearance"
+        },
+        {
+          label: "TechPowerUp DB",
+          url: "https://www.techpowerup.com/gpu-specs/",
+          badge: "Reference"
+        }
+      ]
+    };
+  }
+
+  if (/job|career|intern|internship|swe|hire|resume|workday|greenhouse|lever/i.test(q)) {
+    return {
+      intentLabel: "Job Application & Autofill Suite",
+      suggestions: [
+        { label: "YC Engineering Jobs", url: "https://www.ycombinator.com/jobs", badge: "Roles" },
+        { label: "Application Form", url: "https://httpbin.org/forms/post", badge: "Autofill" },
+        { label: "GitHub Profile", url: "https://github.com/trending", badge: "Portfolio" }
       ]
     };
   }
@@ -1479,7 +1903,13 @@ async function selectLocalDocument(fileObj) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path: fileObj.path })
-    }).catch(() => {});
+    })
+      .then(() => {
+        if (typeof loadQuickFillFacts === "function") loadQuickFillFacts();
+      })
+      .catch(() => {});
+  } else if (typeof loadQuickFillFacts === "function") {
+    loadQuickFillFacts();
   }
 
   // If opened from FILE_CHOOSER_OPENED intercept, upload directly via CDP DOM.setFileInputFiles
@@ -1740,10 +2170,85 @@ async function analyzeTilesSnapshot(snapshotTiles) {
   }
 }
 
+function getTileIndexNumber(targetTileId) {
+  if (!targetTileId) return null;
+  let idx = 1;
+  for (const id of tiles.keys()) {
+    if (id === targetTileId) return idx;
+    idx += 1;
+  }
+  return null;
+}
+
+function resolveInTileNudgeMeta(res) {
+  if (!res || !res.type || res.type === "none") return { tileId: null, inTileText: "", inTileBtnLabel: "" };
+  const p = res.payload || {};
+
+  if (res.type === "autofill") {
+    const tileId = p.tileId || null;
+    const count = Array.isArray(p.fields) ? p.fields.length : 0;
+    const rawSrc =
+      (Array.isArray(p.sources) && p.sources[0]) ||
+      (Array.isArray(res.activityLogEntry?.sources) && res.activityLogEntry.sources[0]) ||
+      "Vault";
+    const shortSrc = String(rawSrc).split(/[\\/]/).pop();
+    const inTileText =
+      count > 0 ? `💡 ${count} field${count === 1 ? "" : "s"} match ${shortSrc}` : `💡 ${res.message}`;
+    return { tileId, inTileText, inTileBtnLabel: "Fill" };
+  }
+
+  if (res.type === "conflict") {
+    const tileId =
+      p.tileId ||
+      p.checkinTileId ||
+      p.arrivalTileId ||
+      (Array.isArray(p.items) && p.items[0]?.tileId) ||
+      focusedTileId ||
+      Array.from(tiles.keys())[0] ||
+      null;
+    let inTileText = `⚠️ ${res.message}`;
+    if (p.arrivalTileId && p.checkinTileId) {
+      const otherId = tileId === p.checkinTileId ? p.arrivalTileId : p.checkinTileId;
+      const otherNum = getTileIndexNumber(otherId);
+      if (otherNum) {
+        const timeDetail =
+          p.arrivalTime && p.checkinCutoff ? ` (${p.arrivalTime} vs ${p.checkinCutoff})` : "";
+        inTileText = `⚠️ Clashes with Tile #${otherNum}${timeDetail}`;
+      }
+    }
+    const inTileBtnLabel = res.actionLabel && res.actionLabel.length <= 14 ? res.actionLabel : "Fix";
+    return { tileId, inTileText, inTileBtnLabel };
+  }
+
+  if (res.type === "assisted_action") {
+    const tileId = p.tileId || focusedTileId || null;
+    const inTileBtnLabel = res.actionLabel && res.actionLabel.length <= 14 ? res.actionLabel : "Insert";
+    return { tileId, inTileText: `💡 ${res.message}`, inTileBtnLabel };
+  }
+
+  if (res.type === "compare") {
+    if (!res.actionLabel && !p.url && !p.bestTileId) {
+      return { tileId: null, inTileText: "", inTileBtnLabel: "" };
+    }
+    const tileId =
+      p.tileId || p.bestTileId || (tiles.size === 1 ? Array.from(tiles.keys())[0] : focusedTileId || null);
+    let inTileText = `💡 ${res.message}`;
+    let inTileBtnLabel = res.actionLabel && res.actionLabel.length <= 16 ? res.actionLabel : "Compare";
+    if (p.bestTileId && p.savings) {
+      inTileText = `💡 Best deal • Saves ₹${Number(p.savings).toLocaleString("en-IN")}`;
+      inTileBtnLabel = "Focus";
+    }
+    return { tileId, inTileText, inTileBtnLabel };
+  }
+
+  return { tileId: p.tileId || null, inTileText: `💡 ${res.message}`, inTileBtnLabel: res.actionLabel || "Approve" };
+}
+
 function buildBannerFromAnalysis(res) {
   if (!res || !res.message || res.type === "none") return null;
 
-  const idSeed = `${res.type}:${res.message}:${res.payload?.tileId || ""}`;
+  const nudgeMeta = resolveInTileNudgeMeta(res);
+  const idSeed = `${res.type}:${res.message}:${nudgeMeta.tileId || res.payload?.tileId || ""}`;
   if (dismissedBanners.has(idSeed) || approvedBanners.has(idSeed)) return null;
 
   const sources = Array.isArray(res.activityLogEntry?.sources) && res.activityLogEntry.sources.length > 0
@@ -1779,6 +2284,9 @@ function buildBannerFromAnalysis(res) {
 
   return {
     id: idSeed,
+    tileId: nudgeMeta.tileId,
+    inTileText: nudgeMeta.inTileText,
+    inTileBtnLabel: nudgeMeta.inTileBtnLabel,
     severity,
     sourceTag: `${icon}<span>${escapeHtml(sources)}</span>`,
     title: res.message,
@@ -1872,6 +2380,9 @@ function getFallbackCopilotBanners() {
         const bannerId = `offline-autofill-${doc.name}-${t.tileId}`;
         banners.push({
           id: bannerId,
+          tileId: t.tileId,
+          inTileText: `💡 ${matched.length} field${matched.length > 1 ? "s" : ""} match ${doc.name}`,
+          inTileBtnLabel: "Fill",
           severity: "info",
           sourceTag: `${ICONS.fileText}<span>${escapeHtml(doc.name)}</span>`,
           title: `Fill ${matched.length} field${matched.length > 1 ? "s" : ""} from ${doc.name}?`,
@@ -1895,6 +2406,63 @@ function getFallbackCopilotBanners() {
   return banners.filter((b) => !dismissedBanners.has(b.id) && !approvedBanners.has(b.id));
 }
 
+function renderInTileNudges(banners) {
+  for (const tile of tiles.values()) {
+    if (tile.nudgeSlot) {
+      tile.nudgeSlot.innerHTML = "";
+      tile.nudgeSlot.classList.add("hidden");
+    }
+  }
+
+  for (const banner of banners) {
+    if (!banner.tileId || !tiles.has(banner.tileId)) continue;
+    const tile = tiles.get(banner.tileId);
+    if (!tile || !tile.nudgeSlot) continue;
+
+    const pill = document.createElement("div");
+    pill.className = `tile-nudge-pill${banner.severity === "warn" ? " warn" : ""}`;
+    pill.title = banner.preview || banner.title || "";
+
+    const actionBtnHtml = banner.hasApproveAction
+      ? `<button type="button" class="tile-nudge-action-btn">${escapeHtml(
+          banner.inTileBtnLabel || banner.approveLabel || "Approve"
+        )}</button>`
+      : "";
+
+    pill.innerHTML = `
+      <span class="tile-nudge-text">${escapeHtml(banner.inTileText || banner.title)}</span>
+      ${actionBtnHtml}
+      <button type="button" class="tile-nudge-dismiss-btn" title="Dismiss nudge" aria-label="Dismiss nudge">${ICONS.x}</button>
+    `;
+
+    ["pointerdown", "mousedown", "click"].forEach((evt) => {
+      pill.addEventListener(evt, (e) => e.stopPropagation());
+    });
+
+    const actBtn = pill.querySelector(".tile-nudge-action-btn");
+    if (actBtn) {
+      actBtn.onclick = (e) => {
+        e.stopPropagation();
+        approvedBanners.add(banner.id);
+        banner.onApprove();
+        evaluateProactiveCopilot();
+      };
+    }
+
+    const dismissBtn = pill.querySelector(".tile-nudge-dismiss-btn");
+    if (dismissBtn) {
+      dismissBtn.onclick = (e) => {
+        e.stopPropagation();
+        dismissedBanners.add(banner.id);
+        evaluateProactiveCopilot();
+      };
+    }
+
+    tile.nudgeSlot.appendChild(pill);
+    tile.nudgeSlot.classList.remove("hidden");
+  }
+}
+
 function evaluateProactiveCopilot() {
   updateCheckoutFlashPill();
   if (!copilotBanners) return;
@@ -1907,6 +2475,7 @@ function evaluateProactiveCopilot() {
     banners.push(...getFallbackCopilotBanners());
   }
 
+  renderInTileNudges(banners);
   copilotBanners.innerHTML = "";
 
   for (const banner of banners) {
@@ -1991,6 +2560,7 @@ port.onMessage.addListener((m) => {
       tile.titleEl.textContent = tile.getDomain(tile.url);
       tile.titleEl.title = tile.url;
       tile.loader.style.display = "none";
+      tile.updateDragChips();
       renderTileRail();
       if (focusedTileId === m.tileId) {
         tile.canvas.focus({ preventScroll: true });
@@ -2009,10 +2579,13 @@ port.onMessage.addListener((m) => {
         actions: Array.isArray(snap.actions) ? snap.actions : []
       });
       const tile = tiles.get(snap.tileId);
-      if (tile && snap.url) {
-        tile.url = snap.url;
-        tile.titleEl.textContent = tile.getDomain(snap.url);
-        tile.titleEl.title = snap.url;
+      if (tile) {
+        if (snap.url) {
+          tile.url = snap.url;
+          tile.titleEl.textContent = tile.getDomain(snap.url);
+          tile.titleEl.title = snap.url;
+        }
+        tile.updateDragChips();
       }
     }
     renderTileRail();
@@ -2179,32 +2752,34 @@ urlInput.addEventListener("keydown", (e) => {
 // Workflows Demo Presets
 presetTech.onclick = () => {
   clearAllTiles();
-  currentGoal = "Tech news and GitHub trending";
+  currentGoal = "Apply for Software Engineering role using Vault resume and transcript";
   const stage = document.getElementById("viewportStage");
   if (stage) stage.scrollTo({ left: 0, top: 0, behavior: "instant" });
 
-  spawnTile("https://news.ycombinator.com", "desktop");
+  spawnTile("https://www.ycombinator.com/jobs", "desktop");
   setTimeout(() => {
-    spawnTile("https://github.com/trending", "desktop");
+    spawnTile("https://httpbin.org/forms/post", "desktop");
   }, 150);
 
-  setHudBadge("yellow", "TECH WORKFLOW ACTIVE");
-  hudMessage.innerHTML = "Monitoring <b>Hacker News</b> discussions alongside <b>GitHub Trending</b> repositories (equal-width split).";
+  setHudBadge("green", "JOB APPLY WORKFLOW");
+  hudMessage.innerHTML =
+    "Opened <b>YC Engineering Jobs</b> alongside a live <b>Application Form</b> — ready for 1-click Vault Autofill &amp; Quick-Fill.";
 };
 
 presetWiki.onclick = () => {
   clearAllTiles();
-  currentGoal = "Research AI across Wikipedia and Reddit";
+  currentGoal = "Check RTX 4070 GPU length mm vs ATX PC case max GPU clearance under ₹75000";
   const stage = document.getElementById("viewportStage");
   if (stage) stage.scrollTo({ left: 0, top: 0, behavior: "instant" });
 
-  spawnTile("https://en.wikipedia.org/wiki/Artificial_intelligence", "desktop");
+  spawnTile("https://mdcomputers.in/index.php?route=product/search&search=RTX%204070", "desktop");
   setTimeout(() => {
-    spawnTile("https://old.reddit.com/r/technology", "desktop");
+    spawnTile("https://mdcomputers.in/index.php?route=product/search&search=ATX%20Cabinet", "desktop");
   }, 150);
 
-  setHudBadge("green", "RESEARCH WORKFLOW ACTIVE");
-  hudMessage.innerHTML = "Cross-referencing <b>Wikipedia</b> knowledge base with live <b>Reddit</b> discussions (equal-width split).";
+  setHudBadge("yellow", "PC BUILD COMPATIBILITY");
+  hudMessage.innerHTML =
+    "Checking <b>GPU length (mm)</b> &amp; pricing against <b>PC Case clearance</b> across live hardware tabs.";
 };
 
 presetClear.onclick = clearAllTiles;
@@ -2332,3 +2907,468 @@ fetch(`${HELPER_BASE_URL}/activity-log`)
     }
   })
   .catch(() => {});
+
+// ============================================================
+// QUICK-FILL POCKET (GET /docs/facts -> 1-CLICK INSERT_TEXT)
+// ============================================================
+const QUICK_FILL_KEY_ORDER = [
+  "name",
+  "email",
+  "phone",
+  "cgpa",
+  "sgpa",
+  "percentage",
+  "usn",
+  "college",
+  "branch",
+  "semester",
+  "dob",
+  "passport",
+  "gender",
+  "company",
+  "address",
+  "city",
+  "pincode",
+  "pnr"
+];
+
+const QUICK_FILL_ACRONYMS = new Set(["cgpa", "sgpa", "usn", "dob", "pnr", "id", "gpa"]);
+
+function formatFactKeyLabel(rawKey) {
+  const clean = String(rawKey || "fact").trim().toLowerCase();
+  if (QUICK_FILL_ACRONYMS.has(clean)) return clean.toUpperCase();
+  return clean
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
+function updateQuickFillTargetLabel() {
+  if (!quickFillTarget) return;
+  if (focusedTileId && tiles.has(focusedTileId)) {
+    const t = tiles.get(focusedTileId);
+    const num = getTileIndexNumber(focusedTileId) || 1;
+    quickFillTarget.textContent = `Target: Tile #${num} (${t.getDomain(t.url)})`;
+  } else {
+    quickFillTarget.textContent = "Focus an input in any tile, then tap a pill";
+  }
+}
+
+function renderQuickFillPocket() {
+  if (quickFillCount) {
+    quickFillCount.textContent = String(quickFillFacts.length);
+  }
+  updateQuickFillTargetLabel();
+  if (!quickFillPills) return;
+
+  if (quickFillFacts.length === 0) {
+    quickFillPills.innerHTML = `<span class="quick-fill-empty">No Vault facts yet — drop PDFs/IDs into MirrorCanvas-Vault or click 📁 Docs.</span>`;
+    return;
+  }
+
+  quickFillPills.innerHTML = "";
+  for (const fact of quickFillFacts) {
+    const label = formatFactKeyLabel(fact.key);
+    const pill = document.createElement("button");
+    pill.type = "button";
+    pill.className = "quick-fill-pill";
+    pill.draggable = true;
+    pill.dataset.factKey = fact.key;
+    pill.dataset.factValue = fact.value;
+    pill.title = `Click to paste or drag onto any tile ("${fact.value}" • ${fact.sources.join(", ")})`;
+    pill.innerHTML = `<span class="quick-fill-key">${escapeHtml(label)}</span><span class="quick-fill-val">${escapeHtml(
+      fact.value
+    )}</span>`;
+
+    pill.addEventListener("dragstart", (e) => {
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "copy";
+        e.dataTransfer.setData("text/plain", fact.value);
+        e.dataTransfer.setData(
+          "application/x-mc-snippet",
+          JSON.stringify({ text: fact.value, label, from: fact.sources[0] || "Quick-Fill Pocket" })
+        );
+      }
+      document.body.classList.add("mc-dragging-snippet");
+    });
+
+    pill.addEventListener("dragend", () => {
+      document.body.classList.remove("mc-dragging-snippet");
+    });
+
+    pill.addEventListener("click", () => {
+      let targetId = focusedTileId && tiles.has(focusedTileId) ? focusedTileId : null;
+      if (!targetId) {
+        const firstVisible = Array.from(tiles.values()).find((t) => t.card.style.display !== "none");
+        if (firstVisible) {
+          setFocusedTile(firstVisible.id);
+          targetId = firstVisible.id;
+        }
+      }
+
+      if (!targetId) {
+        navigator.clipboard?.writeText(fact.value).catch(() => {});
+        setHudBadge("yellow", "COPIED TO CLIPBOARD");
+        hudMessage.textContent = `Copied ${label} ("${fact.value}") — open a tile & click an input box to paste directly.`;
+        syncCopilotDockVisibility();
+        return;
+      }
+
+      const tile = tiles.get(targetId);
+      if (tile && tile.canvas) {
+        tile.canvas.focus({ preventScroll: true });
+      }
+      port.postMessage({ type: "SET_ACTIVE_TILE", tileId: targetId });
+      port.postMessage({ type: "INSERT_TEXT", tileId: targetId, text: fact.value });
+
+      const domain = tile ? tile.getDomain(tile.url) : targetId;
+      logActivity("FILLED", `Quick-Fill pasted ${label} (${fact.sources[0] || "Vault"}) → ${domain}`);
+      setHudBadge("green", "QUICK-FILL PASTED");
+      hudMessage.textContent = `Inserted ${label} ("${fact.value}") into ${domain}.`;
+      syncCopilotDockVisibility();
+
+      pill.classList.add("pasted");
+      const keyEl = pill.querySelector(".quick-fill-key");
+      const origKeyText = keyEl ? keyEl.textContent : label;
+      if (keyEl) keyEl.textContent = `✓ ${label}`;
+      setTimeout(() => {
+        pill.classList.remove("pasted");
+        if (keyEl) keyEl.textContent = origKeyText;
+      }, 900);
+    });
+
+    quickFillPills.appendChild(pill);
+  }
+}
+
+function normalizeAndDedupeFacts(rawFacts) {
+  const map = new Map();
+  for (const item of rawFacts) {
+    if (!item || !item.value) continue;
+    const key = String(item.key || (Array.isArray(item.keys) && item.keys[0]) || "fact")
+      .trim()
+      .toLowerCase();
+    const value = String(item.value).trim();
+    if (!key || !value) continue;
+    const sig = `${key}::${value.toLowerCase()}`;
+    if (!map.has(sig)) {
+      map.set(sig, { key, value, sources: item.source ? [item.source] : ["Vault"] });
+    } else if (item.source && !map.get(sig).sources.includes(item.source)) {
+      map.get(sig).sources.push(item.source);
+    }
+  }
+
+  return Array.from(map.values()).sort((a, b) => {
+    const ia = QUICK_FILL_KEY_ORDER.indexOf(a.key);
+    const ib = QUICK_FILL_KEY_ORDER.indexOf(b.key);
+    if (ia === -1 && ib === -1) return a.key.localeCompare(b.key);
+    if (ia === -1) return 1;
+    if (ib === -1) return -1;
+    return ia - ib;
+  });
+}
+
+async function loadQuickFillFacts() {
+  try {
+    const resp = await fetch(`${HELPER_BASE_URL}/docs/facts`);
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && Array.isArray(data.facts)) {
+        quickFillFacts = normalizeAndDedupeFacts(data.facts);
+        renderQuickFillPocket();
+        return;
+      }
+    }
+  } catch (_) {}
+
+  // Offline fallback from attached or mock local files
+  const fallbackRaw = [];
+  const sourceDocs = selectedLocalFile ? [selectedLocalFile] : MOCK_LOCAL_FILES.slice(0, 2);
+  for (const doc of sourceDocs) {
+    for (const f of doc.fields || []) {
+      fallbackRaw.push({
+        key: f.key || (Array.isArray(f.keys) && f.keys[0]) || "fact",
+        value: f.value,
+        source: doc.name
+      });
+    }
+  }
+  quickFillFacts = normalizeAndDedupeFacts(fallbackRaw);
+  renderQuickFillPocket();
+}
+
+function setQuickFillTrayOpen(open) {
+  if (!quickFillTray) return;
+  quickFillTray.classList.toggle("hidden", !open);
+  if (quickFillBtn) {
+    quickFillBtn.classList.toggle("active", open);
+    quickFillBtn.setAttribute("aria-expanded", String(open));
+  }
+  if (open) {
+    loadQuickFillFacts();
+  }
+  setTimeout(() => layoutEqualWidths(false), 60);
+}
+
+if (quickFillBtn && quickFillTray) {
+  quickFillBtn.onclick = () => {
+    setQuickFillTrayOpen(quickFillTray.classList.contains("hidden"));
+  };
+}
+if (quickFillCloseBtn) {
+  quickFillCloseBtn.onclick = () => setQuickFillTrayOpen(false);
+}
+if (quickFillRefreshBtn) {
+  quickFillRefreshBtn.onclick = () => loadQuickFillFacts();
+}
+
+loadQuickFillFacts();
+
+// ============================================================
+// CUT & STAMP: PINNED LIVE CROP & METRIC MINI-WIDGETS
+// ============================================================
+function syncPinnedStampsDock() {
+  if (!pinnedStampsDock) return;
+  pinnedStampsDock.classList.toggle("hidden", pinnedStamps.size === 0);
+}
+
+function initStampFreeDrag(widgetEl, handleEl) {
+  let dragging = false;
+  let startX = 0;
+  let startY = 0;
+
+  handleEl.addEventListener("mousedown", (e) => {
+    if (e.target.closest("button")) return;
+    dragging = true;
+    startX = e.clientX;
+    startY = e.clientY;
+    const matrix = new WebKitCSSMatrix(window.getComputedStyle(widgetEl).transform);
+    const baseTx = matrix.m41;
+    const baseTy = matrix.m42;
+
+    const onMove = (ev) => {
+      if (!dragging) return;
+      widgetEl.style.transform = `translate(${baseTx + (ev.clientX - startX)}px, ${
+        baseTy + (ev.clientY - startY)
+      }px)`;
+    };
+    const onUp = () => {
+      dragging = false;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  });
+}
+
+function focusSourceTileFromStamp(sourceTileId) {
+  if (parkedTiles.has(sourceTileId)) {
+    restoreTile(sourceTileId);
+    return;
+  }
+  const t = tiles.get(sourceTileId);
+  if (t) {
+    setFocusedTile(sourceTileId);
+    t.card.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+  }
+}
+
+function drawStampCropFrame(stamp) {
+  if (!stamp || stamp.kind !== "crop" || !stamp.canvas || !stamp.ctx) return;
+  const srcTile = tiles.get(stamp.sourceTileId);
+  if (!srcTile || !srcTile.canvas || srcTile.canvas.width === 0 || srcTile.canvas.height === 0) return;
+
+  const sx = Math.round(stamp.crop.rx * srcTile.canvas.width);
+  const sy = Math.round(stamp.crop.ry * srcTile.canvas.height);
+  const sw = Math.max(12, Math.round(stamp.crop.rw * srcTile.canvas.width));
+  const sh = Math.max(12, Math.round(stamp.crop.rh * srcTile.canvas.height));
+
+  const targetW = 212;
+  const targetH = Math.max(48, Math.min(155, Math.round((sh / sw) * targetW)));
+  if (stamp.canvas.width !== targetW || stamp.canvas.height !== targetH) {
+    stamp.canvas.width = targetW;
+    stamp.canvas.height = targetH;
+  }
+
+  stamp.ctx.clearRect(0, 0, targetW, targetH);
+  stamp.ctx.drawImage(srcTile.canvas, sx, sy, sw, sh, 0, 0, targetW, targetH);
+}
+
+function refreshPinnedStampsForTile(tileId) {
+  for (const stamp of pinnedStamps.values()) {
+    if (stamp.sourceTileId !== tileId) continue;
+    if (stamp.kind === "crop") {
+      drawStampCropFrame(stamp);
+    } else if (stamp.kind === "metric" && stamp.metricValEl) {
+      const info = extractTileKeyMetric(tileId);
+      if (info.metric) stamp.metricValEl.textContent = info.metric;
+      if (stamp.metricTitleEl && info.title) stamp.metricTitleEl.textContent = info.title;
+    }
+  }
+}
+
+function markStampsFrozenForTile(tileId) {
+  for (const stamp of pinnedStamps.values()) {
+    if (stamp.sourceTileId === tileId && stamp.dotEl) {
+      stamp.dotEl.classList.add("frozen");
+      stamp.dotEl.title = "Snapshot (source tile closed)";
+    }
+  }
+}
+
+function extractTileKeyMetric(tileId) {
+  const tile = tiles.get(tileId);
+  const ctx = tileContexts.get(tileId) || {};
+  const domain = tile ? tile.getDomain(tile.url) : "Tile";
+  const cleanTitle =
+    String(ctx.title || "")
+      .replace(/\s*[-|:]\s*(amazon|flipkart|croma|booking|wikipedia|reddit).*$/i, "")
+      .trim() || domain;
+  const text = String(ctx.text || "");
+  const priceMatch = text.match(/(?:₹|Rs\.?\s*)[\d,]{2,9}/i);
+  const timeMatch = text.match(/\b\d{1,2}:\d{2}\s*(?:AM|PM|am|pm)?\b/);
+  const metric = priceMatch
+    ? priceMatch[0].replace(/\s+/g, " ").trim()
+    : timeMatch
+    ? `🕒 ${timeMatch[0].trim()}`
+    : cleanTitle.slice(0, 28);
+  return { domain, title: cleanTitle, metric };
+}
+
+function createCropStamp(tileId, crop) {
+  if (!pinnedStampsDock) return;
+  const tile = tiles.get(tileId);
+  if (!tile) return;
+
+  const stampId = "stamp_" + Math.random().toString(36).slice(2, 8);
+  const tileNum = getTileIndexNumber(tileId) || 1;
+  const domain = tile.getDomain(tile.url);
+
+  const widget = document.createElement("div");
+  widget.className = "stamp-widget";
+  widget.innerHTML = `
+    <div class="stamp-header" title="Drag to move this static screenshot stamp anywhere on screen">
+      <button type="button" class="stamp-source-btn" title="Jump back to Tile #${tileNum} (${escapeHtml(domain)})">
+        <span>📌 #${tileNum} ${escapeHtml(domain)}</span>
+      </button>
+      <div class="stamp-actions">
+        <button type="button" class="tile-nudge-dismiss-btn stamp-close-btn" title="Unpin stamp" aria-label="Unpin stamp">${ICONS.x}</button>
+      </div>
+    </div>
+    <div class="stamp-body">
+      <canvas class="stamp-preview-canvas" width="212" height="90"></canvas>
+    </div>
+  `;
+
+  const previewCanvas = widget.querySelector(".stamp-preview-canvas");
+  const stampRecord = {
+    id: stampId,
+    kind: "crop",
+    sourceTileId: tileId,
+    crop,
+    el: widget,
+    canvas: previewCanvas,
+    ctx: previewCanvas.getContext("2d"),
+    dotEl: null
+  };
+
+  widget.querySelector(".stamp-source-btn").onclick = () => focusSourceTileFromStamp(tileId);
+  widget.querySelector(".stamp-close-btn").onclick = () => {
+    widget.remove();
+    pinnedStamps.delete(stampId);
+    syncPinnedStampsDock();
+  };
+  initStampFreeDrag(widget, widget.querySelector(".stamp-header"));
+
+  pinnedStamps.set(stampId, stampRecord);
+  pinnedStampsDock.appendChild(widget);
+  // Capture static screenshot crop once at the moment of cutting so scrolling the website never changes it
+  drawStampCropFrame(stampRecord);
+  syncPinnedStampsDock();
+
+  logActivity("READ", `Pinned static screenshot stamp from #${tileNum} ${domain}`);
+  setHudBadge("green", "STAMP PINNED");
+  hudMessage.textContent = `Pinned static cutout from #${tileNum} ${domain} — stays frozen on the side while you scroll.`;
+}
+
+function createMetricStamp(tileId) {
+  if (!pinnedStampsDock) return;
+  const tile = tiles.get(tileId);
+  if (!tile) return;
+
+  const stampId = "stamp_" + Math.random().toString(36).slice(2, 8);
+  const tileNum = getTileIndexNumber(tileId) || 1;
+  const { domain, title, metric } = extractTileKeyMetric(tileId);
+
+  const widget = document.createElement("div");
+  widget.className = "stamp-widget";
+  widget.innerHTML = `
+    <div class="stamp-header" title="Drag to reposition pinned widget">
+      <button type="button" class="stamp-source-btn" title="Jump back to Tile #${tileNum} (${escapeHtml(domain)})">
+        <span class="stamp-live-dot" title="Pinned from Tile #${tileNum}"></span>
+        <span>#${tileNum} ${escapeHtml(domain)}</span>
+      </button>
+      <div class="stamp-actions">
+        <button type="button" class="tile-nudge-dismiss-btn stamp-close-btn" title="Unpin widget" aria-label="Unpin widget">${ICONS.x}</button>
+      </div>
+    </div>
+    <div class="stamp-body">
+      <div class="stamp-metric-card" draggable="true" title="Drag onto another tile to paste this value">
+        <div class="stamp-metric-value">${escapeHtml(metric)}</div>
+        <div class="stamp-metric-title">${escapeHtml(title)}</div>
+      </div>
+    </div>
+  `;
+
+  const metricCard = widget.querySelector(".stamp-metric-card");
+  metricCard.addEventListener("dragstart", (e) => {
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "copy";
+      e.dataTransfer.setData("text/plain", metric);
+      e.dataTransfer.setData(
+        "application/x-mc-snippet",
+        JSON.stringify({ text: metric, label: "Pinned Metric", from: domain, sourceTileId: tileId })
+      );
+    }
+    document.body.classList.add("mc-dragging-snippet");
+  });
+  metricCard.addEventListener("dragend", () => {
+    document.body.classList.remove("mc-dragging-snippet");
+  });
+
+  const stampRecord = {
+    id: stampId,
+    kind: "metric",
+    sourceTileId: tileId,
+    el: widget,
+    dotEl: widget.querySelector(".stamp-live-dot"),
+    metricValEl: widget.querySelector(".stamp-metric-value"),
+    metricTitleEl: widget.querySelector(".stamp-metric-title")
+  };
+
+  widget.querySelector(".stamp-source-btn").onclick = () => focusSourceTileFromStamp(tileId);
+  widget.querySelector(".stamp-close-btn").onclick = () => {
+    widget.remove();
+    pinnedStamps.delete(stampId);
+    syncPinnedStampsDock();
+  };
+  initStampFreeDrag(widget, widget.querySelector(".stamp-header"));
+
+  pinnedStamps.set(stampId, stampRecord);
+  pinnedStampsDock.appendChild(widget);
+  syncPinnedStampsDock();
+
+  logActivity("READ", `Pinned key metric card (${metric}) from #${tileNum} ${domain}`);
+  setHudBadge("green", "METRIC STAMP PINNED");
+  hudMessage.textContent = `Pinned "${metric}" from #${tileNum} ${domain} onto the corner dock.`;
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    for (const t of tiles.values()) {
+      if (t.isCropping) t.setCropMode(false);
+    }
+  }
+});

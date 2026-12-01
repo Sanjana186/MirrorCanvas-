@@ -4,12 +4,22 @@
   if (!canvas) return;
 
   const gl =
-    canvas.getContext("webgl", { alpha: false, antialias: true, powerPreference: "high-performance" }) ||
-    canvas.getContext("experimental-webgl", { alpha: false, antialias: true });
+    canvas.getContext("webgl", {
+      alpha: false,
+      antialias: true,
+      preserveDrawingBuffer: true,
+      powerPreference: "high-performance"
+    }) ||
+    canvas.getContext("experimental-webgl", {
+      alpha: false,
+      antialias: true,
+      preserveDrawingBuffer: true
+    });
 
   let width = 0;
   let height = 0;
   let rafId = null;
+  let needsStaticRedraw = true;
   let startTime = performance.now();
 
   function resizeCanvas() {
@@ -19,6 +29,7 @@
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
+      needsStaticRedraw = true;
     }
     if (gl) {
       gl.viewport(0, 0, width, height);
@@ -148,7 +159,8 @@
     let lastRender = 0;
     function frame(now) {
       const hasTiles = Boolean(document.querySelector(".tile-card"));
-      if (!document.hidden && (!hasTiles || lastRender === 0) && now - lastRender >= 80) {
+      if (!document.hidden && (needsStaticRedraw || (!hasTiles && now - lastRender >= 80))) {
+        needsStaticRedraw = false;
         lastRender = now;
         const elapsed = (now - startTime) * 0.001;
         gl.uniform2f(resLoc, width, height);

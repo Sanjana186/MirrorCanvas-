@@ -29,7 +29,7 @@
     <div class="omni-container" id="omni">
       <div class="url-bar">
         <svg class="omni-search-icon lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input id="urlInput" type="text" autocomplete="off" placeholder="Enter URL or goal (e.g. compare MacBook Air M3)..." />
+        <input id="urlInput" type="text" autocomplete="off" placeholder="Enter URL or goal (e.g. PC build RTX 4070 clearance or SWE job apply)..." />
         <button id="spawnBtn" class="primary-btn">
           <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           <span>Add Tile</span>
@@ -69,10 +69,14 @@
 
       <div class="intent-presets">
         <button type="button" class="ghost-toolbar-btn file-search-trigger" id="openFileSearchBtn" title="Search local files by content to attach">📁 Docs</button>
+        <button type="button" class="ghost-toolbar-btn quick-fill-trigger" id="quickFillBtn" aria-expanded="false" title="Toggle Quick-Fill Pocket (1-click paste Vault facts into focused tile)">
+          <span>⚡ Quick-Fill</span>
+          <span class="toggle-badge" id="quickFillCount">0</span>
+        </button>
         <button type="button" class="ghost-toolbar-btn" id="tabGroupsBtn" title="Import or save Chrome Tab Groups">🗂️ Groups</button>
         <span class="attached-file-chip hidden" id="attachedFileChip" title="Active local document context"></span>
-        <button class="ghost-toolbar-btn" id="presetTech" title="Open Hacker News + GitHub Trending">Tech</button>
-        <button class="ghost-toolbar-btn" id="presetWiki" title="Open Wikipedia + Reddit">Research</button>
+        <button class="ghost-toolbar-btn" id="presetTech" title="Open Job Board + Live Application Form (triggers Vault Autofill)">💼 Job Apply</button>
+        <button class="ghost-toolbar-btn" id="presetWiki" title="Open GPU Specs + PC Chassis Clearance Compatibility Check">🖥️ PC Build</button>
         <button class="ghost-toolbar-btn subtle-danger" id="presetClear" title="Close all tiles">Clear</button>
       </div>
 
@@ -91,6 +95,21 @@
     </div>
   </header>
 
+  <!-- QUICK-FILL POCKET TRAY (VAULT FACTS -> 1-CLICK INSERT_TEXT) -->
+  <section class="quick-fill-tray hidden" id="quickFillTray" aria-label="Quick-Fill Pocket">
+    <div class="quick-fill-meta">
+      <span class="quick-fill-title">⚡ Quick-Fill Pocket</span>
+      <span class="quick-fill-target" id="quickFillTarget">Focus an input in any tile, then tap a pill</span>
+    </div>
+    <div class="quick-fill-pills" id="quickFillPills"></div>
+    <div class="quick-fill-actions">
+      <button type="button" class="activity-mini-btn" id="quickFillRefreshBtn" title="Reload facts from Vault">↻ Sync</button>
+      <button type="button" class="icon-ghost-btn" id="quickFillCloseBtn" title="Hide Quick-Fill Pocket" aria-label="Hide Quick-Fill Pocket">
+        <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+  </section>
+
   <!-- SPATIAL WORKSPACE: CANVAS + COLLAPSIBLE SIDEBARS -->
   <div class="workspace-layout">
     <main class="canvas-viewport" id="viewportStage">
@@ -98,6 +117,9 @@
         <!-- Equal-width floating browser tab cards mount here -->
       </div>
     </main>
+
+    <!-- CUT & STAMP: PINNED LIVE MINI-WIDGETS CORNER DOCK -->
+    <div class="pinned-stamps-dock hidden" id="pinnedStampsDock" aria-label="Pinned Live Stamps"></div>
 
     <!-- COLLAPSIBLE PARKED SHELF SIDEBAR -->
     <aside class="side-shelf" id="sideShelf" aria-label="Parked Shelf">
@@ -167,7 +189,7 @@
       </div>
 
       <div class="modal-search-row">
-        <input type="text" id="fileSearchInput" autocomplete="off" placeholder='Search inside files (e.g. "sem 6 grades", "id_proof", "MacBook")...' />
+        <input type="text" id="fileSearchInput" autocomplete="off" placeholder='Search inside files (e.g. "sem 6 grades", "id_proof", "React")...' />
         <label class="device-upload-btn" title="Choose a local file from your device">
           <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           <span>Browse</span>
@@ -203,7 +225,7 @@
         </button>
       </div>
       <div class="modal-search-row">
-        <input type="text" id="saveGroupNameInput" autocomplete="off" placeholder='Save current board as group (e.g. "Study Time", "Shopping")...' />
+        <input type="text" id="saveGroupNameInput" autocomplete="off" placeholder='Save current board as group (e.g. "PC Build", "Job Apply")...' />
         <button type="button" class="open-all-btn" id="saveTabGroupBtn">Save Board</button>
       </div>
       <div class="file-search-results" id="tabGroupsList"></div>
