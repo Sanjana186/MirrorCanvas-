@@ -44,6 +44,7 @@ flowchart LR
 - `POST /docs/pick`
 - `POST /docs/rescan`
 - `GET /activity-log`
+- `GET /docs/stats`
 
 ## Key Repository Structure
 ```text
@@ -113,15 +114,15 @@ src/background/tab-manager.js
 - Hunk-level Git pre-commit classification engine [10] — `scripts/classify-commit.js:74`
 
 ## Engineering Commit Story
-`[@..]` (12 recent commits: 75% other · 17% blueprint · 8% scribble)
+`[@...]` (12 recent commits: 58% other · 17% scribble · 17% blueprint · 8% brainwave)
 
 ## Recent Activity
+- `brainwave: add vault stats endpoint and fix windows tty hook`
+- `scribble: auto-update personalized README [skip ci]`
 - `blueprint: update readme note`
 - `scribble: auto-update personalized README [skip ci]`
 - `blueprint: add wHACKiest commit hooks, atomic splitter, README GitHub Action, and Repo X-Ray studio`
 - `feat(canvas): add window.speechSynthesis fallback on SPEAK_RESULT`
-- `Merge integrate/core-helper and manasfirst into machcombined`
-- `improved ui`
 
 > **Category Evidence Vote:** AI/ML: 6 pts · Fintech: 5 pts · Web Application: 5 pts · Developer Tool: 5 pts
 
