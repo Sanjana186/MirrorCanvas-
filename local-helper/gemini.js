@@ -609,11 +609,14 @@ function validateGeminiResponse(data, safeTiles, facts, docSnippets) {
       const actions = Array.isArray(targetTile.actions) ? targetTile.actions : [];
       const submitAction = actions.find((a) => a.id === payload.submitTargetId);
       const actionTxt = `${submitAction?.text || ""} ${actionLabel || ""} ${message}`;
-      if (DANGEROUS_ACTION_RE.test(actionTxt) || (payload.submitTargetId && !submitAction)) {
+      if (DANGEROUS_ACTION_RE.test(actionTxt)) {
         safeType = "none";
         payload = {};
         actionLabel = null;
         message = "Blocked unsafe automated checkout action.";
+      } else if (payload.submitTargetId && !submitAction) {
+        // ChatGPT hides Send until text is typed; keep the prompt fill without a stale submit button ID
+        payload.submitTargetId = null;
       }
     }
   }
