@@ -425,7 +425,6 @@ chrome.runtime.onConnect.addListener((port) => {
 
       await sendCdp(tabId, "Page.enable");
       await sendCdp(tabId, "DOM.enable");
-      await sendCdp(tabId, "Network.enable");
       await sendCdp(tabId, "Page.setInterceptFileChooserDialog", { enabled: true }).catch(() => {});
 
       await sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
@@ -467,6 +466,19 @@ chrome.runtime.onConnect.addListener((port) => {
       });
 
       await sendCdp(tabId, "Page.navigate", { url: targetUrl });
+
+      // Safety screenshot in case background tab compositor delays initial frame
+      setTimeout(() => {
+        const cur = activeTiles.get(tileId);
+        if (cur && ((cur.lastFrameAt || 0) === 0 || Date.now() - cur.lastFrameAt > 900)) {
+          sendCdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 70 }).then((res) => {
+            if (res && res.data && activePort) {
+              cur.lastFrameAt = Date.now();
+              activePort.postMessage({ type: "FRAME", tileId, data: res.data });
+            }
+          }).catch(() => {});
+        }
+      }, 1200);
 
       port.postMessage({
         type: "TILE_READY",
@@ -814,24 +826,16 @@ chrome.runtime.onConnect.addListener((port) => {
       }
     }
 
-    // 9. ADAPTIVE FPS + 500ms STALL WATCHDOG
+    // 9. ACTIVE TILE 500ms STALL WATCHDOG (Never restart startScreencast mid-load)
     if (msg.type === "SET_ACTIVE_TILE") {
-      for (const [tId, tile] of activeTiles.entries()) {
-        if (!tile.isAttached) continue;
-        const isActive = tId === msg.tileId;
-        sendCdp(tile.tabId, "Page.startScreencast", {
-          format: "jpeg",
-          quality: isActive ? 80 : 60,
-          everyNthFrame: isActive ? 1 : 4
+      const tile = activeTiles.get(msg.tileId);
+      if (tile && tile.isAttached && Date.now() - (tile.lastFrameAt || 0) > 500) {
+        sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 75 }).then((res) => {
+          if (res && res.data) {
+            tile.lastFrameAt = Date.now();
+            port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
+          }
         }).catch(() => {});
-        if (isActive && Date.now() - (tile.lastFrameAt || 0) > 500) {
-          sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 80 }).then((res) => {
-            if (res && res.data) {
-              tile.lastFrameAt = Date.now();
-              port.postMessage({ type: "FRAME", tileId: tId, data: res.data });
-            }
-          }).catch(() => {});
-        }
       }
     }
 
