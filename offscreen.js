@@ -5,12 +5,16 @@ let voiceCfg = {
   ttsModel: "eleven_flash_v2_5",
   sttModel: "scribe_v1"
 };
+let cfgLoaded = false;
 
-try {
-  const mod = await import("./voice-config.local.js");
-  if (mod && mod.VOICE_CONFIG) voiceCfg = { ...voiceCfg, ...mod.VOICE_CONFIG };
-} catch (_) {
-  // voice-config.local.js not present; voice alerts stay disabled unless key is set
+async function loadVoiceConfig() {
+  if (cfgLoaded) return voiceCfg;
+  cfgLoaded = true;
+  try {
+    const mod = await import("./voice-config.local.js");
+    if (mod && mod.VOICE_CONFIG) voiceCfg = { ...voiceCfg, ...mod.VOICE_CONFIG };
+  } catch (_) {}
+  return voiceCfg;
 }
 
 const audioCache = new Map();
@@ -25,6 +29,7 @@ function stopCurrentAudio() {
 }
 
 async function speakText(text, overrideKey) {
+  await loadVoiceConfig();
   const clean = String(text || "").trim().slice(0, 220);
   if (!clean) return { ok: false, reason: "empty" };
   const apiKey = overrideKey || voiceCfg.apiKey;
@@ -33,6 +38,7 @@ async function speakText(text, overrideKey) {
   stopCurrentAudio();
 
   let objectUrl = audioCache.get(clean);
+  let fromCache = Boolean(objectUrl);
   if (!objectUrl) {
     const res = await fetch(
       `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceCfg.voiceId)}?output_format=mp3_44100_128`,
@@ -49,7 +55,7 @@ async function speakText(text, overrideKey) {
       }
     );
     if (!res.ok) {
-      return { ok: false, status: res.status, reason: "tts_error" };
+      return { ok: false, status: res.status, reason: await res.text() };
     }
     const blob = await res.blob();
     objectUrl = URL.createObjectURL(blob);
@@ -57,11 +63,16 @@ async function speakText(text, overrideKey) {
   }
 
   currentAudio = new Audio(objectUrl);
-  await currentAudio.play().catch(() => {});
-  return { ok: true, cached: audioCache.has(clean) };
+  try {
+    await currentAudio.play();
+    return { ok: true, cached: fromCache };
+  } catch (err) {
+    return { ok: false, reason: "audio_play_blocked", error: err.message };
+  }
 }
 
 async function transcribeAudio(base64Audio, mimeType = "audio/webm", overrideKey) {
+  await loadVoiceConfig();
   const apiKey = overrideKey || voiceCfg.apiKey;
   if (!apiKey) return { ok: false, reason: "no_key" };
 
@@ -80,6 +91,7 @@ async function transcribeAudio(base64Audio, mimeType = "audio/webm", overrideKey
   return { ok: true, text: data.text || "" };
 }
 
+// Register listener synchronously so messages sent right after createDocument() are never dropped
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || msg.target !== "offscreen") return false;
 
@@ -105,4 +117,3 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   return false;
 });
-

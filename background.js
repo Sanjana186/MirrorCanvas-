@@ -468,8 +468,10 @@ chrome.runtime.onConnect.addListener((port) => {
 
       await sendCdp(tabId, "Page.startScreencast", {
         format: "jpeg",
-        quality: 80,
-        everyNthFrame: 1
+        quality: 60,
+        maxWidth: width,
+        maxHeight: height,
+        everyNthFrame: 2
       });
 
       await sendCdp(tabId, "Page.navigate", { url: targetUrl });
@@ -585,7 +587,7 @@ chrome.runtime.onConnect.addListener((port) => {
       await cleanupAllTiles();
     }
 
-    // 3. RELAY CLICKS
+    // 3. RELAY CLICKS (Fast native CDP click + immediate frame refresh)
     if (msg.type === "CLICK") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -596,44 +598,6 @@ chrome.runtime.onConnect.addListener((port) => {
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
 
         try {
-          // Method 1: Direct DOM element click (100% reliable for links <a>, buttons, inputs on any website)
-          chrome.scripting.executeScript({
-            target: { tabId: tile.tabId },
-            func: (clickX, clickY) => {
-              const el = document.elementFromPoint(clickX, clickY);
-              if (el) {
-                // Focus element if it can be focused (inputs, textareas)
-                if (el.focus) el.focus();
-
-                // If element is a link or inside an <a> tag, navigate in-place (strip target="_blank")
-                const anchor = el.closest ? el.closest('a') : null;
-                if (anchor) {
-                  if (anchor.target === '_blank') {
-                    anchor.target = '_self';
-                  }
-                  if (anchor.href && !anchor.href.startsWith('javascript:')) {
-                    window.location.href = anchor.href;
-                    return;
-                  }
-                  anchor.click();
-                  return;
-                }
-
-                // If element is a button or inside a button, click the button
-                const btn = el.closest ? el.closest('button') : null;
-                if (btn) {
-                  btn.click();
-                  return;
-                }
-
-                // Standard DOM click on the target element
-                el.click();
-              }
-            },
-            args: [x, y]
-          }).catch(() => {});
-
-          // Method 2: CDP mouse event dispatch (standard CDP click pipeline)
           await sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
             type: "mouseMoved",
             x,
@@ -653,6 +617,14 @@ chrome.runtime.onConnect.addListener((port) => {
             button: "left",
             clickCount: 1
           });
+          setTimeout(() => {
+            sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 65 }).then((res) => {
+              if (res && res.data) {
+                tile.lastFrameAt = Date.now();
+                port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
+              }
+            }).catch(() => {});
+          }, 120);
         } catch (_) {}
       }
     }
