@@ -155,7 +155,11 @@ function createPreviewPortBridge() {
         }, 30);
       } else if (msg.type === "SPEAK") {
         setTimeout(() => {
-          emit({ type: "SPEAK_RESULT", ok: mockVoiceEnabled });
+          emit({
+            type: "SPEAK_RESULT",
+            ok: false,
+            reason: mockVoiceEnabled ? "preview_fallback" : "muted"
+          });
         }, 30);
       }
     }
@@ -227,10 +231,22 @@ let currentGoal = "";
 let latestAnalysis = null;
 let voiceEnabled = true;
 let lastSpokenMessage = "";
+let pendingSpeechText = "";
 let activeSuggestions = [];
 let activeCheckoutTileId = null;
 let focusedTileId = null;
 let currentDefaultMode = "desktop";
+
+function speakWithWebSpeechFallback(text) {
+  if (!voiceEnabled || !text || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(String(text).slice(0, 220));
+    utter.rate = 1.03;
+    utter.pitch = 1.0;
+    window.speechSynthesis.speak(utter);
+  } catch (_) {}
+}
 
 function renderVoiceToggleState() {
   if (!voiceToggleBtn) return;
@@ -1689,7 +1705,7 @@ async function analyzeTilesSnapshot(snapshotTiles) {
 
     evaluateProactiveCopilot();
 
-    // Proactive ElevenLabs voice alert for actionable cross-tab insights
+    // Proactive ElevenLabs voice alert (with automatic window.speechSynthesis fallback on SPEAK_RESULT)
     if (
       voiceEnabled &&
       res.type &&
@@ -1698,6 +1714,7 @@ async function analyzeTilesSnapshot(snapshotTiles) {
       res.message !== lastSpokenMessage
     ) {
       lastSpokenMessage = res.message;
+      pendingSpeechText = res.message;
       port.postMessage({ type: "SPEAK", text: res.message });
     }
   } catch (_) {
@@ -2068,10 +2085,22 @@ port.onMessage.addListener((m) => {
     syncCopilotDockVisibility();
   }
 
+  if (m.type === "SPEAK_RESULT") {
+    if (!m.ok && m.reason !== "muted" && voiceEnabled && pendingSpeechText) {
+      speakWithWebSpeechFallback(pendingSpeechText);
+    }
+    pendingSpeechText = "";
+  }
+
   if (m.type === "VOICE_STATE") {
     voiceEnabled = Boolean(m.enabled);
+    if (!voiceEnabled && typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {}
+    }
     renderVoiceToggleState();
-    logActivity("READ", voiceEnabled ? "ElevenLabs voice alerts enabled" : "ElevenLabs voice alerts muted");
+    logActivity("READ", voiceEnabled ? "Voice alerts enabled" : "Voice alerts muted");
   }
 
   if (m.type === "VIEWPORT_UPDATED") {
