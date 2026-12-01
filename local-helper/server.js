@@ -204,6 +204,20 @@ app.get("/activity-log", (req, res) => {
   res.json({ entries: activityLog });
 });
 
+app.get("/docs/stats", (req, res) => {
+  const files = fileStore.getAllFilesSummary();
+  const pdfCount = files.filter((f) => String(f.name || "").toLowerCase().endsWith(".pdf")).length;
+  const imageCount = files.filter((f) => /\.(png|jpe?g|webp)$/i.test(f.name || "")).length;
+  res.json({
+    ok: true,
+    totalFiles: files.length,
+    pdfCount,
+    imageCount,
+    totalFacts: fileStore.getAllFacts().length,
+    uptimeSeconds: Math.round(process.uptime())
+  });
+});
+
 // Brownie Challenge 1 Live Repo & Commit Copilot (Local Repo + Any Public GitHub Repo)
 registerBrownieRoutes(app);
 
