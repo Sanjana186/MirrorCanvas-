@@ -2125,7 +2125,7 @@ async function analyzeTilesSnapshot(snapshotTiles) {
       const r = await fetch(`${HELPER_BASE_URL}/docs/search?q=${encodeURIComponent(docName)}`);
       if (r.ok) {
         const d = await r.json();
-        const match = (d.files || []).find((f) => f.name === docName) || (d.files || [])[0];
+        const match = (d.files || []).find((f) => f.name === docName);
         if (match) docText = match.snippet || "";
       }
     } catch (_) {}
