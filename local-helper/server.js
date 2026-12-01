@@ -10,7 +10,8 @@ const {
   analyzeWorkspace,
   resolveIntentUrls,
   getConfiguredKeys,
-  isMockMode
+  isMockMode,
+  taskContextStore
 } = require("./gemini");
 
 const PORT = parseInt(process.env.PORT || "4310", 10);
@@ -26,7 +27,7 @@ app.use(
     allowedHeaders: ["Content-Type"]
   })
 );
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "6mb" }));
 
 const fileStore = new SafeFolderStore(SAFE_FOLDER_PATH);
 const activityLog = [];
@@ -203,6 +204,42 @@ app.post("/docs/rescan", async (req, res) => {
 
 app.get("/activity-log", (req, res) => {
   res.json({ entries: activityLog });
+});
+
+// ============================================================================
+// TASK CONTEXT FEEDBACK & STATE (Hypothesis correction, approvals, dismissals)
+// ============================================================================
+app.get("/task/state", (req, res) => {
+  res.json({
+    tasks: taskContextStore.getAllStates().map((t) => taskContextStore.getPromptSummary(t))
+  });
+});
+
+app.post("/task/feedback", (req, res) => {
+  try {
+    const { taskId, kind, text = "", actionTitle = "", actionKind = "" } = req.body || {};
+    if (!taskId || !kind) {
+      return res.status(400).json({ ok: false, error: "Missing taskId or kind" });
+    }
+    const updated = taskContextStore.applyUserFeedback({ taskId, kind, text, actionTitle, actionKind });
+    if (!updated) {
+      return res.status(404).json({ ok: false, error: `Unknown taskId: ${taskId}` });
+    }
+    pushActivity({
+      engine: "task-context",
+      action: `feedback_${kind}`,
+      sources: updated.activeSourceIds || [],
+      details:
+        kind === "correct_goal"
+          ? `User corrected task hypothesis -> "${updated.userCorrectedGoal}"`
+          : kind === "reject_hypothesis"
+          ? `User rejected inferred hypothesis for ${taskId}`
+          : `${kind}: ${actionTitle || updated.hypothesis}`
+    });
+    res.json({ ok: true, taskContext: taskContextStore.getPromptSummary(updated) });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 // Serve raw Safe-Folder file bytes

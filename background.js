@@ -69,12 +69,25 @@ async function extractTileSnapshot(tileId, tile) {
   const res = await sendCdp(tile.tabId, "Runtime.evaluate", {
     returnByValue: true,
     expression: `(() => {
+      const vh = window.innerHeight || 800;
+      const vw = window.innerWidth || 1000;
+
+      // Light, fast visibility check (avoids getComputedStyle layout thrashing on hundreds of nodes)
       const isVisible = (el) => {
         if (!el) return false;
         const r = el.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) return false;
-        const s = getComputedStyle(el);
-        return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+        return r.width > 0 && r.height > 0;
+      };
+
+      const isInViewport = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+      };
+
+      const isChromeNoise = (el) => {
+        if (!el || !el.closest) return false;
+        return Boolean(el.closest('nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"], .cookie-banner, #cookie-banner, [aria-hidden="true"]'));
       };
 
       const getLabel = (el) => {
@@ -84,31 +97,172 @@ async function extractTileSnapshot(tileId, tile) {
         }
         const wrap = el.closest('label');
         if (wrap && wrap.innerText) return wrap.innerText.trim();
+        const prev = el.previousElementSibling;
+        const prevTxt = prev && prev.innerText && prev.innerText.trim().length <= 45 ? prev.innerText.trim() : '';
         return (
           el.getAttribute('aria-label') ||
           el.getAttribute('placeholder') ||
+          prevTxt ||
           el.getAttribute('name') ||
           el.id ||
           ''
         ).trim();
       };
 
-      // Clean readable text (strip scripts, styles, SVGs, nav, footer)
-      const clone = document.body ? document.body.cloneNode(true) : null;
-      let cleanText = '';
-      if (clone) {
-        clone.querySelectorAll('script,style,svg,noscript,nav,footer').forEach(n => n.remove());
-        cleanText = (clone.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 3000);
+      // 1. Structured Data (JSON-LD) first
+      const structuredData = [];
+      const structuredTypes = [];
+      document.querySelectorAll('script[type="application/ld+json"]').forEach((sc) => {
+        if (structuredData.length >= 6) return;
+        try {
+          const raw = JSON.parse(sc.textContent || '');
+          const items = Array.isArray(raw) ? raw : raw['@graph'] ? raw['@graph'] : [raw];
+          for (const it of items) {
+            if (!it || typeof it !== 'object') continue;
+            const t = it['@type'];
+            if (t) {
+              (Array.isArray(t) ? t : [t]).forEach((x) => structuredTypes.push(String(x)));
+            }
+            const compact = {};
+            for (const k of ['@type', 'name', 'headline', 'description', 'brand', 'sku', 'price', 'priceCurrency', 'offers', 'aggregateRating', 'hiringOrganization', 'jobLocation', 'baseSalary', 'datePosted', 'validThrough', 'employmentType']) {
+              if (it[k] !== undefined) compact[k] = it[k];
+            }
+            if (Object.keys(compact).length > 1) {
+              structuredData.push(compact);
+            }
+          }
+        } catch (_) {}
+      });
+
+      // 2. Readability & Privacy Hints
+      const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
+      const sensitiveInputCount = Array.from(document.querySelectorAll('input, textarea')).filter((el) => {
+        const t = (el.getAttribute('type') || '').toLowerCase();
+        const meta = (getLabel(el) + ' ' + (el.name || '') + ' ' + (el.id || '')).toLowerCase();
+        return t === 'password' || /(card\\s*no|credit\\s*card|debit\\s*card|cvv|cvc|otp|upi\\s*pin|mpin|atm\\s*pin|aadhaar|aadhar)/i.test(meta);
+      }).length;
+
+      const hasPdfEmbed = Boolean(
+        document.querySelector('embed[type="application/pdf"], object[type="application/pdf"], iframe[src*=".pdf"]') ||
+        (document.contentType && document.contentType.includes('pdf'))
+      );
+
+      let bigCanvasArea = 0;
+      document.querySelectorAll('canvas').forEach((c) => {
+        if (!isVisible(c)) return;
+        const r = c.getBoundingClientRect();
+        bigCanvasArea += r.width * r.height;
+      });
+      const isCanvasDominant = bigCanvasArea > vw * vh * 0.35;
+
+      let blockedIframeCount = 0;
+      document.querySelectorAll('iframe').forEach((f) => {
+        if (!isVisible(f)) return;
+        try {
+          const _ = f.contentDocument && f.contentDocument.body;
+        } catch (_) {
+          blockedIframeCount += 1;
+        }
+      });
+
+      const hasPrimaryMedia = Boolean(document.querySelector('video, audio, ytd-player, #movie_player'));
+      const hasChatComposer = Boolean(document.querySelector('#prompt-textarea, [data-testid="prompt-textarea"], [aria-label*="Message" i][contenteditable="true"]'));
+      const hasFormElement = Boolean(document.querySelector('form'));
+      const hasArticle = Boolean(document.querySelector('article, main'));
+
+      // 3. Structured Main-Content Blocks (Tables, Key-Values, Headings, Lists, Paragraphs — NOT top-truncated)
+      const root = document.querySelector('main, article, [role="main"]') || document.body;
+      const blocks = [];
+      const seenTexts = new Set();
+      let currentHeading = '';
+      let bIdx = 0;
+      const MAX_BLOCKS = 90;
+
+      const pushBlock = (kind, text, el) => {
+        if (bIdx >= MAX_BLOCKS) return;
+        const clean = String(text || '').replace(/\\s+/g, ' ').trim();
+        if (clean.length < 3) return;
+        const sig = kind + ':' + clean.slice(0, 90).toLowerCase();
+        if (seenTexts.has(sig)) return;
+        seenTexts.add(sig);
+        bIdx += 1;
+        blocks.push({
+          blockId: 'dom-b' + bIdx,
+          kind,
+          headingContext: currentHeading || undefined,
+          text: clean.slice(0, 520),
+          viewportVisible: el ? isInViewport(el) : false,
+          position: bIdx,
+          readMethod: 'DOM'
+        });
+      };
+
+      if (root) {
+        const walkerSelector = 'h1, h2, h3, h4, table tr, dl, p, li';
+        const nodes = root.querySelectorAll(walkerSelector);
+        for (const el of nodes) {
+          if (bIdx >= MAX_BLOCKS) break;
+          if (!isVisible(el) || isChromeNoise(el)) continue;
+          const tag = el.tagName.toLowerCase();
+
+          if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4') {
+            const hTxt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (hTxt && hTxt.length <= 100) {
+              currentHeading = hTxt;
+              pushBlock('paragraph', hTxt, el);
+            }
+          } else if (tag === 'tr') {
+            const cells = Array.from(el.querySelectorAll('th, td'))
+              .map((c) => (c.innerText || '').replace(/\\s+/g, ' ').trim())
+              .filter(Boolean);
+            if (cells.length >= 2) {
+              const rowTxt = cells.length === 2 ? (cells[0] + ': ' + cells[1]) : cells.join(' | ');
+              pushBlock(cells.length === 2 ? 'key_value' : 'table_row', rowTxt, el);
+            }
+          } else if (tag === 'dl') {
+            const dts = el.querySelectorAll('dt');
+            dts.forEach((dt) => {
+              const dd = dt.nextElementSibling;
+              if (dd && dd.tagName.toLowerCase() === 'dd') {
+                const k = (dt.innerText || '').replace(/\\s+/g, ' ').trim();
+                const v = (dd.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (k && v) pushBlock('key_value', k + ': ' + v, dt);
+              }
+            });
+          } else if (tag === 'li') {
+            if (el.closest('nav, header, footer')) continue;
+            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (txt.length >= 10 && txt.length <= 400) {
+              pushBlock('list', txt, el);
+            }
+          } else if (tag === 'p') {
+            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (txt.length >= 16) {
+              pushBlock('paragraph', txt, el);
+            }
+          }
+        }
       }
 
-      // Tag safe form inputs (never read or tag password / card / cvv fields)
+      // Fast text summary WITHOUT deep cloneNode(true) reflow on massive pages
+      let cleanText = '';
+      if (root) {
+        cleanText = (root.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 4500);
+      }
+
+      // 4. Tag safe form inputs (STRICTLY skip password, card, cvv, otp, pin, aadhaar)
       const inputs = [];
       let inIdx = 0;
       document.querySelectorAll('input, textarea, select, [contenteditable="true"]').forEach((el) => {
         if (inIdx >= 25 || !isVisible(el)) return;
         const type = (el.getAttribute('type') || el.tagName).toLowerCase();
+        if (type === 'hidden' || type === 'submit' || type === 'button') return;
         const label = getLabel(el);
-        const sensitive = type === 'password' || /(card|cvv|cvc|pin|otp|secret)/i.test(label + ' ' + (el.name || ''));
+        const sensitive =
+          type === 'password' ||
+          /(password|passwd|card\\s*(?:no|number)?|credit\\s*card|debit\\s*card|cvv|cvc|upi\\s*pin|mpin|atm\\s*pin|\\botp\\b|secret|aadhaar|aadhar)/i.test(
+            label + ' ' + (el.name || '') + ' ' + (el.id || '')
+          );
         if (sensitive) return;
         const mcId = 'mc-in-' + inIdx++;
         el.setAttribute('data-mc-id', mcId);
@@ -118,11 +272,12 @@ async function extractTileSnapshot(tileId, tile) {
           type,
           name: el.name || '',
           label: label.slice(0, 80),
-          value: (el.value || el.innerText || '').slice(0, 100)
+          value: (el.value !== undefined ? el.value : el.innerText || '').slice(0, 120),
+          viewportVisible: isInViewport(el)
         });
       });
 
-      // Tag top visible clickable actions (buttons, links, option rows)
+      // 5. Tag visible clickable actions
       const actions = [];
       let actIdx = 0;
       document.querySelectorAll('button, a[href], [role="button"], input[type="submit"]').forEach((el) => {
@@ -134,17 +289,57 @@ async function extractTileSnapshot(tileId, tile) {
         actions.push({ id: mcId, tag: el.tagName.toLowerCase(), text: txt });
       });
 
+      // 6. Attention signals (selected text & focused field)
+      let selectedText = '';
+      try {
+        selectedText = String(window.getSelection() || '').trim().slice(0, 400);
+      } catch (_) {}
+
+      const tableCount = document.querySelectorAll('table').length;
+      const cardCount = document.querySelectorAll('[class*="product" i], [class*="card" i], [data-component-type="s-search-result"]').length;
+
       return {
         url: location.href,
         title: document.title || '',
         text: cleanText,
+        blocks,
+        structuredData,
+        structuredTypes,
+        selectedText,
         inputs,
-        actions
+        actions,
+        domHints: {
+          hasPasswordInput,
+          hasSensitiveInputs: sensitiveInputCount > 0,
+          hasPdfEmbed,
+          isCanvasDominant,
+          blockedIframeCount,
+          hasPrimaryMedia,
+          hasChatComposer,
+          hasFormElement,
+          hasArticle,
+          tableCount,
+          cardCount,
+          domEmpty: cleanText.replace(/\\s+/g, '').length < 30 && blocks.length === 0
+        }
       };
     })()`
   });
 
   return res && res.result ? res.result.value : null;
+}
+
+function buildMeaningfulSnapshotSig(snap) {
+  if (!snap) return "";
+  const url = String(snap.url || "");
+  const title = String(snap.title || "");
+  const inputSig = (snap.inputs || []).map((i) => `${i.label}=${i.value}`).join("|");
+  const structSig = (snap.blocks || [])
+    .filter((b) => b.kind === "table_row" || b.kind === "key_value" || b.kind === "form")
+    .slice(0, 20)
+    .map((b) => b.text)
+    .join("|");
+  return `${url}::${title}::${inputSig}::${structSig}::${snap.selectedText || ""}`;
 }
 
 async function collectAndSendSnapshots(force = false) {
@@ -156,11 +351,17 @@ async function collectAndSendSnapshots(force = false) {
     if (!tile.isAttached) continue;
     const snap = await extractTileSnapshot(tileId, tile);
     if (!snap) continue;
-    if (textDiffRatio(tile.lastText || "", snap.text) > 0.2) {
+    const nextSig = buildMeaningfulSnapshotSig(snap);
+    if (
+      nextSig !== tile.lastSnapshotHash ||
+      textDiffRatio(tile.lastText || "", (snap.text || "").slice(0, 2500)) > 0.25
+    ) {
       changed = true;
     }
-    tile.lastText = snap.text;
+    tile.lastSnapshotHash = nextSig;
+    tile.lastText = (snap.text || "").slice(0, 2500);
     tile.url = snap.url || tile.url;
+    tile.hasSensitiveInputs = Boolean(snap.domHints && (snap.domHints.hasPasswordInput || snap.domHints.hasSensitiveInputs));
     snapshots.push({ tileId, ...snap });
   }
 
@@ -410,8 +611,8 @@ chrome.runtime.onConnect.addListener((port) => {
       }
 
       const mode = msg.mode || "desktop";
-      const width = mode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width;
-      const height = mode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height;
+      const width = msg.width || (mode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width);
+      const height = msg.height || (mode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height);
 
       // Open as a tab in the current Chrome window (avoids Windows native window occlusion stalling paint)
       const tab = await chrome.tabs.create({ url: "about:blank", active: false });
@@ -438,7 +639,7 @@ chrome.runtime.onConnect.addListener((port) => {
         mode,
         width,
         height,
-        lastFrameAt: Date.now(),
+        lastFrameAt: 0,
         lastText: ""
       });
 
@@ -483,25 +684,11 @@ chrome.runtime.onConnect.addListener((port) => {
 
       await sendCdp(tabId, "Page.startScreencast", {
         format: "jpeg",
-        quality: 75,
+        quality: 60,
         everyNthFrame: 1
       });
 
-      await sendCdp(tabId, "Page.navigate", { url: targetUrl });
-
-      // Safety screenshot in case background tab compositor delays initial frame
-      setTimeout(() => {
-        const cur = activeTiles.get(tileId);
-        if (cur && ((cur.lastFrameAt || 0) === 0 || Date.now() - cur.lastFrameAt > 900)) {
-          sendCdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 70 }).then((res) => {
-            if (res && res.data && activePort) {
-              cur.lastFrameAt = Date.now();
-              activePort.postMessage({ type: "FRAME", tileId, data: res.data });
-            }
-          }).catch(() => {});
-        }
-      }, 1200);
-
+      // Notify canvas immediately so the spinner clears & viewport attaches even while slow sites resolve
       port.postMessage({
         type: "TILE_READY",
         tileId,
@@ -511,6 +698,30 @@ chrome.runtime.onConnect.addListener((port) => {
         width,
         height
       });
+
+      // Start navigation non-blocking so slow servers never stall other tiles or TILE_READY
+      sendCdp(tabId, "Page.navigate", { url: targetUrl }).catch(() => {});
+
+      // Safety screenshots in case background tab compositor delays initial frame
+      [700, 2000].forEach((delay) => {
+        setTimeout(() => {
+          const cur = activeTiles.get(tileId);
+          if (cur && cur.isAttached && !cur.capturingFrame && ((cur.lastFrameAt || 0) === 0 || Date.now() - cur.lastFrameAt > 1200)) {
+            cur.capturingFrame = true;
+            sendCdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 60 })
+              .then((res) => {
+                if (res && res.data && activePort) {
+                  cur.lastFrameAt = Date.now();
+                  activePort.postMessage({ type: "FRAME", tileId, data: res.data });
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                cur.capturingFrame = false;
+              });
+          }
+        }, delay);
+      });
     } catch (err) {
       console.error("Error spawning tile tab:", err);
       port.postMessage({ type: "ERROR", tileId, error: err.message });
@@ -518,17 +729,18 @@ chrome.runtime.onConnect.addListener((port) => {
   }
 
   port.onMessage.addListener(async (msg) => {
+    // 0. MV3 KEEPALIVE HEARTBEAT (prevents 30s service worker idle kill / 5-min port disconnect)
+    if (msg.type === "PING") return;
+
     // 1. SPAWN A NEW TILE TAB
     if (msg.type === "SPAWN_TILE") {
-      await spawnSingleTile(msg);
+      spawnSingleTile(msg);
     }
 
-    // 1a. SPAWN MULTIPLE TILES FROM GOAL BAR
+    // 1a. SPAWN MULTIPLE TILES FROM GOAL BAR (in parallel!)
     if (msg.type === "SPAWN_BATCH" && Array.isArray(msg.sites)) {
       const sites = msg.sites.slice(0, 4);
-      for (const site of sites) {
-        await spawnSingleTile(site);
-      }
+      Promise.all(sites.map((site) => spawnSingleTile(site))).catch(() => {});
     }
 
     // 1b. TOGGLE / RESIZE VIEWPORT (Mobile vs Desktop or custom size)
@@ -617,7 +829,31 @@ chrome.runtime.onConnect.addListener((port) => {
       await cleanupAllTiles();
     }
 
-    // 3. RELAY CLICKS (Non-blocking + immediate visual refresh for background tabs)
+    // Single-flight, debounced frame capture — NEVER stacks concurrent Page.captureScreenshot calls!
+    function requestFreshFrame(tileId, tile, delayMs = 70) {
+      if (!tile || !tile.isAttached) return;
+      if (tile.frameTimer) clearTimeout(tile.frameTimer);
+      tile.frameTimer = setTimeout(() => {
+        tile.frameTimer = null;
+        if (!tile.isAttached || tile.capturingFrame) return;
+        // Skip screenshot if Page.startScreencast ALREADY delivered a fresh frame recently
+        if (Date.now() - (tile.lastFrameAt || 0) < 90) return;
+        tile.capturingFrame = true;
+        sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 58 })
+          .then((res) => {
+            if (res && res.data && activePort) {
+              tile.lastFrameAt = Date.now();
+              activePort.postMessage({ type: "FRAME", tileId, data: res.data });
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            tile.capturingFrame = false;
+          });
+      }, delayMs);
+    }
+
+    // 3. RELAY CLICKS (Instant CDP mouse dispatch — zero double-click, zero screenshot flood)
     if (msg.type === "CLICK") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -626,58 +862,16 @@ chrome.runtime.onConnect.addListener((port) => {
         const curH = tile.height || MOBILE_VIEWPORT.height;
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
-        const clickTime = Date.now();
 
-        (async () => {
-          const domRes = await chrome.scripting.executeScript({
-            target: { tabId: tile.tabId },
-            func: (clickX, clickY) => {
-              const el = document.elementFromPoint(clickX, clickY);
-              if (!el) return { navigated: false };
-              if (el.focus) el.focus();
-              const anchor = el.closest ? el.closest('a') : null;
-              if (anchor) {
-                if (anchor.target === '_blank') anchor.target = '_self';
-                if (anchor.href && !anchor.href.startsWith('javascript:')) {
-                  window.location.href = anchor.href;
-                  return { navigated: true };
-                }
-                anchor.click();
-                return { navigated: true };
-              }
-              const btn = el.closest ? el.closest('button') : null;
-              if (btn) {
-                btn.click();
-                return { navigated: false };
-              }
-              el.click();
-              return { navigated: false };
-            },
-            args: [x, y]
-          }).catch(() => null);
+        sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y }).catch(() => {});
+        sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }).catch(() => {});
+        sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }).catch(() => {});
 
-          const alreadyNavigated = domRes && domRes[0] && domRes[0].result && domRes[0].result.navigated;
-          if (!alreadyNavigated) {
-            sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }).catch(() => {});
-            sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }).catch(() => {});
-          }
-
-          // Force visual refresh on background tab after click/navigation
-          [150, 500, 1100].forEach((delay) => {
-            setTimeout(() => {
-              sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 70 }).then((res) => {
-                if (res && res.data) {
-                  tile.lastFrameAt = Date.now();
-                  port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
-                }
-              }).catch(() => {});
-            }, delay);
-          });
-        })().catch(() => {});
+        requestFreshFrame(msg.tileId, tile, 120);
       }
     }
 
-    // 4. RELAY SCROLL
+    // 4. RELAY SCROLL (Pure non-blocking CDP mouseWheel + single debounced trailing frame refresh)
     if (msg.type === "SCROLL") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -685,18 +879,6 @@ chrome.runtime.onConnect.addListener((port) => {
         const curH = tile.height || MOBILE_VIEWPORT.height;
         const scrollY = Math.round(msg.deltaY || 0);
         const scrollX = Math.round(msg.deltaX || 0);
-
-        chrome.scripting.executeScript({
-          target: { tabId: tile.tabId },
-          func: (dy, dx) => {
-            window.scrollBy({ top: dy, left: dx, behavior: "instant" });
-            if (document.scrollingElement) document.scrollingElement.scrollTop += dy;
-            const active = document.activeElement;
-            if (active && active.scrollHeight > active.clientHeight) active.scrollTop += dy;
-          },
-          args: [scrollY, scrollX]
-        }).catch(() => {});
-
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
 
@@ -708,14 +890,7 @@ chrome.runtime.onConnect.addListener((port) => {
           deltaY: scrollY
         }).catch(() => {});
 
-        setTimeout(() => {
-          sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 75 }).then((res) => {
-            if (res && res.data) {
-              tile.lastFrameAt = Date.now();
-              port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
-            }
-          }).catch(() => {});
-        }, 50);
+        requestFreshFrame(msg.tileId, tile, 75);
       }
     }
 
@@ -725,95 +900,92 @@ chrome.runtime.onConnect.addListener((port) => {
       if (tile && tile.isAttached && tile.mode !== "desktop") {
         const curW = tile.width || MOBILE_VIEWPORT.width;
         const curH = tile.height || MOBILE_VIEWPORT.height;
-        try {
-          const points = (msg.touchPoints || []).map((p) => ({
-            x: Math.max(0, Math.min(curW, Math.round(p.ratioX * curW))),
-            y: Math.max(0, Math.min(curH, Math.round(p.ratioY * curH)))
-          }));
-          await sendCdp(tile.tabId, "Input.dispatchTouchEvent", {
-            type: msg.touchType,
-            touchPoints: points
-          });
-        } catch (_) {}
+        const points = (msg.touchPoints || []).map((p) => ({
+          x: Math.max(0, Math.min(curW, Math.round(p.ratioX * curW))),
+          y: Math.max(0, Math.min(curH, Math.round(p.ratioY * curH)))
+        }));
+        sendCdp(tile.tabId, "Input.dispatchTouchEvent", {
+          type: msg.touchType,
+          touchPoints: points
+        }).catch(() => {});
+        requestFreshFrame(msg.tileId, tile, 90);
       }
     }
 
-    // 6. RELAY KEYBOARD
+    // 6. RELAY KEYBOARD (Instant non-blocking CDP key dispatch + debounced visual update)
     if (msg.type === "KEY") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
-        try {
-          const isEnter = msg.key === "Enter" || msg.keyCode === 13;
-          const isBackspace = msg.key === "Backspace" || msg.keyCode === 8;
+        const isEnter = msg.key === "Enter" || msg.keyCode === 13;
+        const isBackspace = msg.key === "Backspace" || msg.keyCode === 8;
 
-          if (isEnter) {
-            await sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-              type: "keyDown",
-              key: "Enter",
-              code: "Enter",
-              windowsVirtualKeyCode: 13,
-              nativeVirtualKeyCode: 13,
-              text: "\r",
-              unmodifiedText: "\r"
-            });
-            await sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-              type: "keyUp",
-              key: "Enter",
-              code: "Enter",
-              windowsVirtualKeyCode: 13,
-              nativeVirtualKeyCode: 13
-            });
-          } else if (isBackspace) {
-            await sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-              type: "keyDown",
-              key: "Backspace",
-              code: "Backspace",
-              windowsVirtualKeyCode: 8,
-              nativeVirtualKeyCode: 8
-            });
-            await sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-              type: "keyUp",
-              key: "Backspace",
-              code: "Backspace",
-              windowsVirtualKeyCode: 8,
-              nativeVirtualKeyCode: 8
-            });
-          } else if (msg.text) {
-            // In Chromium, dispatching keyDown with text already inserts the character.
-            // Dispatching a separate 'char' event caused it to type twice!
-            await sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-              type: "keyDown",
-              key: msg.key,
-              code: msg.code,
-              windowsVirtualKeyCode: msg.keyCode,
-              nativeVirtualKeyCode: msg.keyCode,
-              text: msg.text,
-              unmodifiedText: msg.text
-            });
-            await sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-              type: "keyUp",
-              key: msg.key,
-              code: msg.code,
-              windowsVirtualKeyCode: msg.keyCode,
-              nativeVirtualKeyCode: msg.keyCode
-            });
-          } else {
-            await sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-              type: "keyDown",
-              key: msg.key,
-              code: msg.code,
-              windowsVirtualKeyCode: msg.keyCode,
-              nativeVirtualKeyCode: msg.keyCode
-            });
-            await sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-              type: "keyUp",
-              key: msg.key,
-              code: msg.code,
-              windowsVirtualKeyCode: msg.keyCode,
-              nativeVirtualKeyCode: msg.keyCode
-            });
-          }
-        } catch (_) {}
+        if (isEnter) {
+          sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "Enter",
+            code: "Enter",
+            windowsVirtualKeyCode: 13,
+            nativeVirtualKeyCode: 13,
+            text: "\r",
+            unmodifiedText: "\r"
+          }).catch(() => {});
+          sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "Enter",
+            code: "Enter",
+            windowsVirtualKeyCode: 13,
+            nativeVirtualKeyCode: 13
+          }).catch(() => {});
+        } else if (isBackspace) {
+          sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "Backspace",
+            code: "Backspace",
+            windowsVirtualKeyCode: 8,
+            nativeVirtualKeyCode: 8
+          }).catch(() => {});
+          sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "Backspace",
+            code: "Backspace",
+            windowsVirtualKeyCode: 8,
+            nativeVirtualKeyCode: 8
+          }).catch(() => {});
+        } else if (msg.text) {
+          sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: msg.key,
+            code: msg.code,
+            windowsVirtualKeyCode: msg.keyCode,
+            nativeVirtualKeyCode: msg.keyCode,
+            text: msg.text,
+            unmodifiedText: msg.text
+          }).catch(() => {});
+          sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: msg.key,
+            code: msg.code,
+            windowsVirtualKeyCode: msg.keyCode,
+            nativeVirtualKeyCode: msg.keyCode
+          }).catch(() => {});
+        } else {
+          sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: msg.key,
+            code: msg.code,
+            windowsVirtualKeyCode: msg.keyCode,
+            nativeVirtualKeyCode: msg.keyCode
+          }).catch(() => {});
+          sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: msg.key,
+            code: msg.code,
+            windowsVirtualKeyCode: msg.keyCode,
+            nativeVirtualKeyCode: msg.keyCode
+          }).catch(() => {});
+        }
+
+        requestFreshFrame(msg.tileId, tile, 85);
       }
     }
 
@@ -822,6 +994,7 @@ chrome.runtime.onConnect.addListener((port) => {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached && msg.text) {
         sendCdp(tile.tabId, "Input.insertText", { text: msg.text }).catch(() => {});
+        requestFreshFrame(msg.tileId, tile, 85);
       }
     }
 
@@ -868,6 +1041,37 @@ chrome.runtime.onConnect.addListener((port) => {
     // 10. MANUAL OR ON-DEMAND CLEAN SNAPSHOT EXTRACTION
     if (msg.type === "EXTRACT_ALL_TILES") {
       await collectAndSendSnapshots(true);
+    }
+
+    // 10b. SELECTIVE PRIVACY-SAFE SCREENSHOT FALLBACK (ONLY for non-sensitive weak-DOM sources requested by Agent 1)
+    if (msg.type === "CAPTURE_SOURCE_SCREENSHOT" && msg.tileId) {
+      const tile = activeTiles.get(msg.tileId);
+      if (!tile || !tile.isAttached || isPaymentUrl(tile.url) || tile.hasSensitiveInputs) {
+        port.postMessage({
+          type: "SOURCE_SCREENSHOT_RESULT",
+          tileId: msg.tileId,
+          ok: false,
+          reason: "sensitive_or_unavailable"
+        });
+      } else {
+        sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 75 })
+          .then((res) => {
+            port.postMessage({
+              type: "SOURCE_SCREENSHOT_RESULT",
+              tileId: msg.tileId,
+              ok: Boolean(res && res.data),
+              data: res && res.data ? res.data : null
+            });
+          })
+          .catch(() => {
+            port.postMessage({
+              type: "SOURCE_SCREENSHOT_RESULT",
+              tileId: msg.tileId,
+              ok: false,
+              reason: "capture_failed"
+            });
+          });
+      }
     }
 
     // 11. REACT-SAFE FORM AUTO-FILL (Never auto-submits)
@@ -1031,7 +1235,12 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => {
     if (activePort === port) activePort = null;
     chrome.debugger.onEvent.removeListener(onEvent);
-    cleanupAllTiles();
+    // Delay cleanup slightly so a quick MV3 auto-reconnect doesn't wipe live tabs
+    setTimeout(() => {
+      if (!activePort) {
+        cleanupAllTiles();
+      }
+    }, 1500);
   });
 });
 
