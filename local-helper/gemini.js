@@ -710,6 +710,41 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
   const deterministicFill = runDeterministicAutofillRules(safeTiles, facts);
   if (deterministicFill) return deterministicFill;
 
+  // STAGE 1c: GitHub Repo Auto-Detect -> 1-click Brownie Challenge Repo X-Ray tile
+  const hasBrownieTile = safeTiles.some((t) => /localhost:4310\/brownie|127\.0\.0\.1:4310\/brownie/i.test(t.url || ""));
+  if (!hasBrownieTile) {
+    const NON_REPO_OWNERS = new Set([
+      "trending", "search", "settings", "explore", "login", "signup",
+      "notifications", "pulls", "issues", "marketplace", "topics", "orgs", "features"
+    ]);
+    for (const t of safeTiles) {
+      const m = String(t.url || "").match(/^https?:\/\/github\.com\/([^/\s?#]+)\/([^/\s?#]+)/i);
+      if (m && !NON_REPO_OWNERS.has(m[1].toLowerCase())) {
+        const owner = m[1];
+        const repo = m[2].replace(/\.git$/i, "");
+        const repoUrl = `https://github.com/${owner}/${repo}`;
+        const port = process.env.PORT || "4310";
+        return {
+          summary: `GitHub repository ${owner}/${repo} detected — ready for wHACKiest Commit X-Ray and Personalized README generation.`,
+          type: "compare",
+          message: `X-Ray ${owner}/${repo} commits & generate a personalized README?`,
+          actionLabel: "Open Repo X-Ray",
+          payload: {
+            label: `Repo X-Ray (${repo})`,
+            url: `http://localhost:${port}/brownie?repo=${encodeURIComponent(repoUrl)}`
+          },
+          activityLogEntry: {
+            timestamp: new Date().toISOString(),
+            engine: "rules",
+            action: "github_repo_detected",
+            sources: [repoUrl],
+            details: `Detected GitHub repo ${owner}/${repo} and suggested wHACKiest Repo Intelligence Studio tile`
+          }
+        };
+      }
+    }
+  }
+
   // STAGE 2: Mock AI mode if toggled on or no keys configured
   if (isMockMode()) {
     return buildMockAnalysis(goal, safeTiles, facts);

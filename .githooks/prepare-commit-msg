@@ -1,0 +1,169 @@
+#!/usr/bin/env node
+/**
+ * wHACKiest Brownie Challenge 1 — prepare-commit-msg Hook
+ * Presents the classified commit suggestion to the developer for interactive
+ * review, edit, category selection (for ambiguous commits), and approval.
+ */
+
+const fs = require("fs");
+const path = require("path");
+const readline = require("readline");
+const { execSync } = require("child_process");
+const { VALID_PREFIXES, WHACKIEST_CATEGORIES } = require("../scripts/classify-commit");
+
+const commitMsgFile = process.argv[2];
+const commitSource = process.argv[3] || ""; // "message", "merge", "squash", "commit", or ""
+
+// Skip merge/squash/amend commits
+if (["merge", "squash", "commit"].includes(commitSource)) {
+  process.exit(0);
+}
+
+const gitDir = execSync("git rev-parse --git-dir", { encoding: "utf8" }).trim();
+const statePath = path.join(gitDir, "WHACKIEST_COMMIT_SUGGESTION.json");
+
+if (!fs.existsSync(statePath)) {
+  process.exit(0);
+}
+
+let suggestion = null;
+try {
+  suggestion = JSON.parse(fs.readFileSync(statePath, "utf8"));
+} catch (_) {
+  process.exit(0);
+}
+
+if (!suggestion || suggestion.empty || !suggestion.suggestedMessage) {
+  process.exit(0);
+}
+
+const existingRaw = fs.existsSync(commitMsgFile) ? fs.readFileSync(commitMsgFile, "utf8") : "";
+const firstLine = existingRaw.split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith("#")) || "";
+
+// If developer already passed a valid wHACKiest `-m "<prefix>: ..."` message, keep it
+const existingPrefixMatch = firstLine.match(/^([a-z]+):\s+.+/);
+if (commitSource === "message" && existingPrefixMatch && VALID_PREFIXES.has(existingPrefixMatch[1])) {
+  process.exit(0);
+}
+
+// If running in non-interactive mode (e.g. CI / scripts) or developer passed -m without prefix:
+// Auto-prefix `-m` message if non-interactive; otherwise open interactive review on TTY!
+function openTtyStream() {
+  try {
+    if (process.platform === "win32") {
+      return fs.createReadStream("CONIN$");
+    }
+    return fs.createReadStream("/dev/tty");
+  } catch (_) {
+    return null;
+  }
+}
+
+async function interactiveReview() {
+  const ttyIn = process.env.WHACKIEST_NON_INTERACTIVE === "true" ? null : openTtyStream();
+
+  // If no TTY available, pre-fill the commit message file cleanly so git editor shows it
+  if (!ttyIn) {
+    const finalMsg =
+      commitSource === "message" && firstLine
+        ? `${suggestion.prefix}: ${firstLine}`
+        : suggestion.suggestedMessage;
+
+    const comments = [
+      "",
+      "# [wHACKiest Commit Classifier]",
+      `# Suggested: ${suggestion.suggestedMessage}`,
+      `# Candidates: ${(suggestion.ranked || []).map((r) => `${r.prefix} (${r.confidence}%)`).join(", ")}`,
+      suggestion.ambiguityNote ? `# Note: ${suggestion.ambiguityNote}` : null,
+      "# Valid prefixes: whack | unbreak | polish | brainwave | experiment | blueprint | scribble | tune | checkpoint"
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    fs.writeFileSync(commitMsgFile, `${finalMsg}\n${comments}\n`, "utf8");
+    process.exit(0);
+  }
+
+  const rl = readline.createInterface({ input: ttyIn, output: process.stdout });
+  const ask = (q) => new Promise((resolve) => rl.question(q, resolve));
+
+  try {
+    let chosenPrefix = suggestion.prefix;
+    let chosenDesc =
+      commitSource === "message" && firstLine
+        ? firstLine.replace(/^[a-z]+(\([^)]*\))?:\s*/i, "").trim()
+        : suggestion.description;
+
+    console.log("\n[wHACKiest Review] Suggested commit message:");
+    console.log(`  -> ${chosenPrefix}: ${chosenDesc}`);
+
+    if (suggestion.isAmbiguous && suggestion.alternatives && suggestion.alternatives.length > 0) {
+      console.log("\n  Multiple categories detected:");
+      console.log(`    [1] ${chosenPrefix} (primary)`);
+      suggestion.alternatives.forEach((alt, idx) => {
+        console.log(`    [${idx + 2}] ${alt.prefix} — ${alt.label} (${alt.confidence}%)`);
+      });
+    }
+
+    const choice = (
+      await ask("\n  [A]pprove / [E]dit / [C]hange prefix / [K] Checkpoint / [S]plit atomic / [X]Cancel (default: A): ")
+    )
+      .trim()
+      .toLowerCase();
+
+    if (choice === "x") {
+      console.log("  Commit cancelled by developer.");
+      rl.close();
+      ttyIn.destroy();
+      process.exit(1);
+    }
+
+    if (choice === "s") {
+      console.log("\n  To split your staged files into clean atomic wHACKiest commits (with --undo backup), run:");
+      console.log("    node scripts/split-commit.js\n");
+      rl.close();
+      ttyIn.destroy();
+      process.exit(1);
+    }
+
+    if (choice === "k") {
+      chosenPrefix = "checkpoint";
+    }
+
+    if (choice === "c") {
+      console.log("\n  Available wHACKiest prefixes:");
+      WHACKIEST_CATEGORIES.forEach((c, i) => {
+        console.log(`    ${i + 1}. ${c.prefix.padEnd(11)} — ${c.label}`);
+      });
+      const pick = (await ask("  Enter prefix name or number (1-9): ")).trim().toLowerCase();
+      const num = parseInt(pick, 10);
+      if (!Number.isNaN(num) && num >= 1 && num <= WHACKIEST_CATEGORIES.length) {
+        chosenPrefix = WHACKIEST_CATEGORIES[num - 1].prefix;
+      } else if (VALID_PREFIXES.has(pick)) {
+        chosenPrefix = pick;
+      }
+    }
+
+    if (choice === "e") {
+      const edited = (await ask(`  Enter full message (or description for "${chosenPrefix}: "): `)).trim();
+      if (edited) {
+        const m = edited.match(/^([a-z]+):\s+(.+)$/);
+        if (m && VALID_PREFIXES.has(m[1])) {
+          chosenPrefix = m[1];
+          chosenDesc = m[2].trim();
+        } else {
+          chosenDesc = edited;
+        }
+      }
+    }
+
+    const finalLine = `${chosenPrefix}: ${chosenDesc}`;
+    fs.writeFileSync(commitMsgFile, `${finalLine}\n`, "utf8");
+    console.log(`  Approved: ${finalLine}\n`);
+  } finally {
+    rl.close();
+    ttyIn.destroy();
+  }
+}
+
+interactiveReview().catch(() => process.exit(0));

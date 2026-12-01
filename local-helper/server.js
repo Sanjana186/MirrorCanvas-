@@ -10,6 +10,7 @@ const {
   getConfiguredKeys,
   isMockMode
 } = require("./gemini");
+const { registerBrownieRoutes } = require("./brownie");
 
 const PORT = parseInt(process.env.PORT || "4310", 10);
 const SAFE_FOLDER_PATH = (process.env.SAFE_FOLDER_PATH || "").trim() || undefined;
@@ -202,6 +203,9 @@ app.post("/docs/rescan", async (req, res) => {
 app.get("/activity-log", (req, res) => {
   res.json({ entries: activityLog });
 });
+
+// Brownie Challenge 1 Live Repo & Commit Copilot (Local Repo + Any Public GitHub Repo)
+registerBrownieRoutes(app);
 
 async function start() {
   await fileStore.init();
