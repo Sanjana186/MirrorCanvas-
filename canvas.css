@@ -128,9 +128,10 @@ body {
   border-radius: var(--radius-panel);
   box-shadow: var(--hairline-inner), var(--shadow-glass);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 12px;
   z-index: 120;
   flex-shrink: 0;
 }
@@ -191,7 +192,7 @@ body {
 /* #OMNI UNIFIED COMMAND BAR */
 .omni-container {
   position: relative;
-  flex: 1;
+  flex: 1 1 280px;
   max-width: 460px;
   min-width: 240px;
 }

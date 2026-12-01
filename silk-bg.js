@@ -145,8 +145,11 @@
     const resLoc = gl.getUniformLocation(program, "u_res");
     const timeLoc = gl.getUniformLocation(program, "u_time");
 
+    let lastRender = 0;
     function frame(now) {
-      if (!document.hidden) {
+      const hasTiles = Boolean(document.querySelector(".tile-card"));
+      if (!document.hidden && (!hasTiles || lastRender === 0) && now - lastRender >= 80) {
+        lastRender = now;
         const elapsed = (now - startTime) * 0.001;
         gl.uniform2f(resLoc, width, height);
         gl.uniform1f(timeLoc, elapsed);
