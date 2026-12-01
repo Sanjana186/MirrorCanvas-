@@ -1,0 +1,31 @@
+#!/usr/bin/env node
+/**
+ * wHACKiest Brownie Challenge 1 — commit-msg Hook
+ * Validates that the final commit message follows `<prefix>: <description>`
+ * using one of the 9 wHACKiest prefixes.
+ */
+
+const fs = require("fs");
+const { VALID_PREFIXES } = require("../scripts/classify-commit");
+
+const msgFile = process.argv[2];
+if (!msgFile || !fs.existsSync(msgFile)) process.exit(0);
+
+const raw = fs.readFileSync(msgFile, "utf8");
+const firstLine = raw.split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith("#")) || "";
+
+// Allow git-generated merge/revert/fixup commits
+if (/^(Merge |Revert |fixup! |squash! )/i.test(firstLine)) {
+  process.exit(0);
+}
+
+const m = firstLine.match(/^([a-z]+):\s+(.{3,})$/);
+if (!m || !VALID_PREFIXES.has(m[1])) {
+  console.error("\n[wHACKiest] Commit message rejected — does not match wHACKiest convention.");
+  console.error(`  Received: "${firstLine}"`);
+  console.error("  Expected: <prefix>: <description>");
+  console.error("  Prefixes: whack | unbreak | polish | brainwave | experiment | blueprint | scribble | tune | checkpoint\n");
+  process.exit(1);
+}
+
+process.exit(0);

@@ -1,0 +1,8 @@
+#!/bin/sh
+# wHACKiest Brownie Challenge 1 — Pre-Commit Hook
+# Automatically inspects staged code changes, classifies them into the
+# wHACKiest commit convention, and writes the suggestion for review/approval.
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+node "$REPO_ROOT/scripts/classify-commit.js" --write-state
+exit 0
