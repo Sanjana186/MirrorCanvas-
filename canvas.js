@@ -2132,8 +2132,8 @@ async function analyzeTilesSnapshot(snapshotTiles) {
     mergedTiles.push({
       tileId: tId,
       url: tile.url,
-      title: `Vault Doc: ${docName}`,
-      text: docText,
+      title: `Open Document: ${docName}`,
+      text: docText.slice(0, 2400),
       inputs: [],
       actions: []
     });

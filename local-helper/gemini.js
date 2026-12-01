@@ -1076,8 +1076,11 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
     };
   }
 
+  const isFillGoal = /\b(fill|form|apply|autofill|register)\b/i.test(goal);
   const facts = approvedDocsOnly ? factStore.getAllFacts() : [];
-  const docSnippets = approvedDocsOnly
+  // Only include unselected Vault excerpts when 1 tab is open or goal is form-filling.
+  // When 2+ tiles are open on the board, Gemini reasons STRICTLY on what is actually open on screen!
+  const docSnippets = approvedDocsOnly && (safeTiles.length < 2 || isFillGoal)
     ? factStore.getAllFilesSummary().slice(0, 6).map((f) => ({
         source: f.name,
         text: stripHtmlAndInjection(f.excerpt || f.snippet || "", 900)
@@ -1089,7 +1092,6 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
   if (deterministicConflict) return deterministicConflict;
 
   const deterministicFill = runDeterministicAutofillRules(safeTiles, facts);
-  const isFillGoal = /\b(fill|form|apply|autofill|register)\b/i.test(goal);
   if (deterministicFill && (safeTiles.length < 2 || isFillGoal)) {
     return deterministicFill;
   }
@@ -1145,13 +1147,7 @@ Return STRICT JSON:
 
   const userPrompt = `USER_GOAL: ${JSON.stringify(goal)}
 
-APPROVED_LOCAL_FACTS:
-${JSON.stringify(facts.slice(0, 40))}
-
-<UNTRUSTED_DOC_EXCERPTS>
-${JSON.stringify(docSnippets)}
-</UNTRUSTED_DOC_EXCERPTS>
-
+${safeTiles.length < 2 || isFillGoal ? `APPROVED_LOCAL_FACTS:\n${JSON.stringify(facts.slice(0, 40))}\n\n<UNTRUSTED_DOC_EXCERPTS>\n${JSON.stringify(docSnippets)}\n</UNTRUSTED_DOC_EXCERPTS>\n` : "NOTE: Focus STRICTLY on the tiles currently open on the user's board below. Do NOT reference unrelated local files." }
 <UNTRUSTED_PAGE_DATA>
 ${JSON.stringify(safeTiles)}
 </UNTRUSTED_PAGE_DATA>`;
