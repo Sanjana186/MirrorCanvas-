@@ -115,15 +115,15 @@ src/canvas.css
 - Hunk-level Git pre-commit classification engine [10] — `scripts/classify-commit.js:74`
 
 ## Engineering Commit Story
-`[@...]` (12 recent commits: 67% other · 17% brainwave · 8% blueprint · 8% unbreak)
+`[@-....]` (12 recent commits: 50% other · 17% brainwave · 8% polish · 8% scribble)
 
 ## Recent Activity
+- `polish: quick comment`
+- `scribble: auto-update personalized README [skip ci]`
 - `blueprint: add wHACKiest pre-commit hooks and automated README GitHub Action`
 - `brainwave: add Use Case 4 3-way invoice reconciliation and real-site Gmail/Sheets support`
 - `unbreak: harden Phase 2 AI prompts, eligibility rules, assisted_action, and 22/22 hard test suite`
 - `brainwave: harden gemini prompts, grounding, curated site sets, voice brevity, and S1-S5/H1-H5 test suite`
-- `perf,fix(ui): fix top-bar search bar visibility, pause WebGL silk shader when tiles are open, and skip desktop touchMove spam`
-- `fix(vault): skip CDP loader & SET_VIEWPORT when resizing local Vault doc tiles`
 
 > **Category Evidence Vote:** AI/ML: 6 pts · Fintech: 5 pts · Web Application: 5 pts · Developer Tool: 5 pts
 
