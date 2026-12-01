@@ -708,7 +708,12 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
   if (deterministicConflict) return deterministicConflict;
 
   const deterministicFill = runDeterministicAutofillRules(safeTiles, facts);
-  if (deterministicFill) return deterministicFill;
+  // If user only has 1 tab open (or goal specifically asks to fill), return instant rule autofill.
+  // When 2+ tabs are open, let Gemini perform cross-tab reasoning first, and fall back to autofill if Gemini has nothing higher-priority.
+  const isFillGoal = /\b(fill|form|apply|autofill|register)\b/i.test(goal);
+  if (deterministicFill && (safeTiles.length < 2 || isFillGoal)) {
+    return deterministicFill;
+  }
 
   // STAGE 2: Mock AI mode if toggled on or no keys configured
   if (isMockMode()) {
@@ -757,7 +762,11 @@ Payload shapes by type:
 - "compare": { "url": "https://...", "label": "Site Name" } OR { "bestTileId": "...", "savings": 0 }
 - "conflict": { "conflictType": "time_clash|budget_exceeded|policy_clash|spec_clash", "details": "..." }
 - "assisted_action": { "tileId": "...", "inputId": "mc-in-...", "text": "...", "submitTargetId": "mc-act-... or null" }
-- "none": {}`;
+- "none": {}
+
+PROACTIVE MULTI-TAB RULE:
+- When 2+ tabs are open, ALWAYS prioritize cross-tab synthesis, comparison, or spotting what's missing across them over trivial newsletter/search inputs.
+- If the user is on general/home pages (like Wikipedia + Reddit) without a narrow topic yet, use "compare" or "assisted_action" with a friendly proactive prompt like: "I see Wikipedia and Reddit open — what specific topic are you researching so I can pull matching pages for you?"`;
 
   const docSnippets = approvedDocsOnly
     ? factStore.getAllFilesSummary().slice(0, 6).map((f) => ({
@@ -782,6 +791,7 @@ ${JSON.stringify(safeTiles)}
     const { data, fromCache, engine } = await callGeminiJson(systemInstruction, userPrompt, cacheKey);
     const allowedTypes = new Set(["compare", "conflict", "autofill", "assisted_action", "none"]);
     const safeType = allowedTypes.has(data?.type) ? data.type : "none";
+    if (safeType === "none" && deterministicFill) return deterministicFill;
 
     return {
       summary: String(data?.summary || "Workspace analyzed."),
