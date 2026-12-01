@@ -203,6 +203,29 @@ app.get("/activity-log", (req, res) => {
   res.json({ entries: activityLog });
 });
 
+// Serve an indexed Safe-Folder / picked document (PDF, image, text) safely by name or path
+app.get("/docs/view", (req, res) => {
+  const name = String(req.query.name || "").trim();
+  const reqPath = String(req.query.path || "").trim();
+  let matched = null;
+  for (const record of fileStore.filesMap.values()) {
+    if ((name && record.name === name) || (reqPath && record.path === reqPath)) {
+      matched = record;
+      break;
+    }
+  }
+  if (!matched) {
+    return res.status(404).send("Document not found in Safe Vault.");
+  }
+  pushActivity({
+    engine: "vault",
+    action: "doc_viewed_on_board",
+    sources: [matched.name],
+    details: `Opened ${matched.name} directly on MirrorCanvas board`
+  });
+  return res.sendFile(matched.path);
+});
+
 async function start() {
   await fileStore.init();
   const server = app.listen(PORT, "127.0.0.1", () => {
