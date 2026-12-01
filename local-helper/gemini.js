@@ -1041,7 +1041,7 @@ function buildMockAnalysis(goal, tiles, facts) {
   };
 }
 
-async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true }, factStore) {
+async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true, manual = false }, factStore) {
   const safeTiles = (Array.isArray(tiles) ? tiles : []).map((t) => ({
     tileId: String(t.tileId || ""),
     url: String(t.url || ""),
@@ -1077,24 +1077,24 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
   }
 
   const isFillGoal = /\b(fill|form|apply|autofill|register)\b/i.test(goal);
-  const isSingleChatOnly =
-    safeTiles.length === 1 &&
-    !isFillGoal &&
-    /(chatgpt\.com|chat\.openai\.com|claude\.ai|gemini\.google\.com|perplexity\.ai)/i.test(safeTiles[0].url || "");
+  const hasChatTile = safeTiles.some((t) =>
+    /(chatgpt\.com|chat\.openai\.com|claude\.ai|gemini\.google\.com|perplexity\.ai)/i.test(t.url || "")
+  );
 
-  if (isSingleChatOnly) {
+  // Don't auto-pop random ChatGPT summary prompts the instant ChatGPT loads with no goal
+  if (hasChatTile && !String(goal || "").trim() && !manual) {
     return {
-      summary: "ChatGPT is ready. Open a document or second tab beside it to draft a prompt.",
+      summary: "ChatGPT is ready. Type a goal or click Analyze Now whenever you want a prompt drafted.",
       type: "none",
-      message: "Open a document or second tab beside ChatGPT to analyze together.",
+      message: "ChatGPT ready — click Analyze Now when you're on the page you want to ask about.",
       actionLabel: null,
       payload: {},
       activityLogEntry: {
         timestamp: new Date().toISOString(),
         engine: "rules",
-        action: "chat_waiting_for_context",
-        sources: [safeTiles[0].title || safeTiles[0].url],
-        details: "Skipped unselected Vault files while only ChatGPT is open"
+        action: "chat_waiting_for_user",
+        sources: safeTiles.map((t) => t.title || t.url),
+        details: "Waiting for user goal or Analyze Now before drafting a ChatGPT prompt"
       }
     };
   }
