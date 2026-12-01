@@ -87,7 +87,7 @@ class DiskCache {
     try {
       if (!fs.existsSync(CACHE_DIR)) fs.mkdirSync(CACHE_DIR, { recursive: true });
       fs.writeFileSync(CACHE_FILE, JSON.stringify(this.data, null, 2), "utf8");
-    } catch (_) {}
+    } catch (_) { }
   }
 
   makeKey(prefix, obj) {
@@ -424,9 +424,9 @@ function runInvoiceReconciliationRule(goal = "", tiles = [], docSnippets = []) {
 
   const replyInput = emailTile
     ? (emailTile.inputs || []).find((i) =>
-        /reply|message|body|compose|draft|response/i.test(`${i.label || ""} ${i.name || ""} ${i.id || ""}`) ||
-        String(i.type || "").toLowerCase() === "textarea"
-      )
+      /reply|message|body|compose|draft|response/i.test(`${i.label || ""} ${i.name || ""} ${i.id || ""}`) ||
+      String(i.type || "").toLowerCase() === "textarea"
+    )
     : null;
   const sendBtn = emailTile
     ? (emailTile.actions || []).find((a) => /\b(send|reply|draft)\b/i.test(a.text || "") && !DANGEROUS_ACTION_RE.test(a.text || ""))
@@ -526,11 +526,11 @@ function runInvoiceReconciliationRule(goal = "", tiles = [], docSnippets = []) {
       paymentDate: paymentDate ? paymentDate.label : null,
       draftAction: replyInput
         ? {
-            tileId: emailTile.tileId,
-            inputId: replyInput.id,
-            value: draftText,
-            submitTargetId: sendBtn ? sendBtn.id : null
-          }
+          tileId: emailTile.tileId,
+          inputId: replyInput.id,
+          value: draftText,
+          submitTargetId: sendBtn ? sendBtn.id : null
+        }
         : null
     },
     activityLogEntry: {
@@ -1358,9 +1358,9 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
   const facts = approvedDocsOnly ? factStore.getAllFacts() : [];
   const docSnippets = approvedDocsOnly
     ? factStore.getAllFilesSummary().slice(0, 20).map((f) => ({
-        source: f.name,
-        text: stripHtmlAndInjection(f.excerpt || f.snippet || "", 900)
-      }))
+      source: f.name,
+      text: stripHtmlAndInjection(f.excerpt || f.snippet || "", 900)
+    }))
     : [];
 
   // STAGE 1: Deterministic Rules First (0 API Calls!)
@@ -1462,3 +1462,4 @@ module.exports = {
   getConfiguredKeys,
   isMockMode
 };
+//demo check for pre commit implementation 
