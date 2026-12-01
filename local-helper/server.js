@@ -203,7 +203,22 @@ app.get("/activity-log", (req, res) => {
   res.json({ entries: activityLog });
 });
 
-// Serve an indexed Safe-Folder / picked document (PDF, image, text) safely by name or path
+// Serve raw Safe-Folder file bytes
+app.get("/docs/raw", (req, res) => {
+  const name = String(req.query.name || "").trim();
+  const reqPath = String(req.query.path || "").trim();
+  let matched = null;
+  for (const record of fileStore.filesMap.values()) {
+    if ((name && record.name === name) || (reqPath && record.path === reqPath)) {
+      matched = record;
+      break;
+    }
+  }
+  if (!matched) return res.status(404).send("Document not found in Safe Vault.");
+  return res.sendFile(matched.path);
+});
+
+// Serve a clean HTML viewer page so PDFs, images & text render reliably inside CDP tiles and stay readable by Gemini
 app.get("/docs/view", (req, res) => {
   const name = String(req.query.name || "").trim();
   const reqPath = String(req.query.path || "").trim();
@@ -223,7 +238,44 @@ app.get("/docs/view", (req, res) => {
     sources: [matched.name],
     details: `Opened ${matched.name} directly on MirrorCanvas board`
   });
-  return res.sendFile(matched.path);
+
+  const esc = (s) =>
+    String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  const ext = path.extname(matched.name).toLowerCase();
+  const rawUrl = `/docs/raw?name=${encodeURIComponent(matched.name)}`;
+  const isImg = [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext);
+  const isPdf = ext === ".pdf";
+
+  const factsHtml = (matched.fields || [])
+    .map((f) => `<span class="pill"><b>${esc(f.key)}:</b> ${esc(f.value)}</span>`)
+    .join("");
+
+  return res.type("html").send(`<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>${esc(matched.name)} — MirrorCanvas Vault</title>
+<style>
+  body{margin:0;background:#0f172a;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}
+  header{padding:12px 16px;background:#1e293b;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center}
+  header h1{margin:0;font-size:15px}
+  .badge{font-size:11px;padding:3px 8px;border-radius:999px;background:#0ea5e933;color:#38bdf8;border:1px solid #38bdf855}
+  .facts{padding:10px 16px;display:flex;flex-wrap:wrap;gap:6px;background:#111827;border-bottom:1px solid #1f2937}
+  .pill{font-size:12px;padding:4px 9px;border-radius:8px;background:#1e293b;border:1px solid #334155}
+  main{flex:1;overflow:auto;padding:16px}
+  img{max-width:100%;border-radius:10px;display:block;margin:0 auto;box-shadow:0 10px 30px #0008}
+  embed{width:100%;height:72vh;border-radius:8px;border:1px solid #334155;background:#fff;margin-bottom:14px}
+  pre{white-space:pre-wrap;word-break:break-word;font-family:inherit;line-height:1.55;font-size:13px;background:#1e293b;padding:14px;border-radius:10px;border:1px solid #334155}
+</style></head><body>
+  <header><h1>📄 ${esc(matched.name)}</h1><span class="badge">Safe Vault · On-Device</span></header>
+  ${factsHtml ? `<div class="facts">${factsHtml}</div>` : ""}
+  <main>
+    ${isImg ? `<img src="${rawUrl}" alt="${esc(matched.name)}" />` : ""}
+    ${isPdf ? `<embed src="${rawUrl}" type="application/pdf" />` : ""}
+    ${matched.text ? `<pre>${esc(matched.text.slice(0, 8000))}</pre>` : ""}
+  </main>
+</body></html>`);
 });
 
 async function start() {
