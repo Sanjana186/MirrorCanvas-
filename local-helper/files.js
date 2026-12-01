@@ -4,6 +4,12 @@ const os = require("os");
 const chokidar = require("chokidar");
 const pdfParse = require("pdf-parse");
 const Tesseract = require("tesseract.js");
+const {
+  redactSensitiveText,
+  buildBlocksFromDocumentPages,
+  extractTypedEntitiesFromBlocks,
+  buildDocumentSourceProfile
+} = require("./sourceModel");
 
 const SUPPORTED_PDF = new Set([".pdf"]);
 const SUPPORTED_IMG = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"]);
@@ -11,35 +17,6 @@ const SUPPORTED_TXT = new Set([".txt", ".md", ".json", ".csv"]);
 const ALL_SUPPORTED = new Set([...SUPPORTED_PDF, ...SUPPORTED_IMG, ...SUPPORTED_TXT]);
 
 const PICKED_STORE_PATH = path.join(__dirname, ".picked-files.json");
-
-/**
- * Redacts sensitive numbers (credit/debit cards, CVVs, PINs, OTPs, Aadhaar, passwords)
- * BEFORE any text is sent to Gemini or logged.
- */
-function redactSensitiveText(input = "") {
-  if (!input) return "";
-  let text = String(input);
-
-  // Credit/debit card numbers (13-19 digits with optional spaces or hyphens)
-  text = text.replace(/\b(?:\d[ -]*?){13,19}\b/g, "[REDACTED_CARD]");
-
-  // CVV / CVC / PIN / OTP / Password key-value pairs
-  text = text.replace(
-    /\b(cvv|cvc|security\s*code|atm\s*pin|mpin|upi\s*pin|pin|otp|password|passcode|secret)\b(\s*[:=\-#]?\s*)([A-Za-z0-9!@#$%^&*_.-]{3,24})/gi,
-    "$1$2[REDACTED_SECRET]"
-  );
-
-  // 12-digit Aadhaar numbers (xxxx xxxx xxxx or xxxxxxxxxxxx)
-  text = text.replace(/\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g, "[REDACTED_AADHAAR]");
-
-  // Bank account numbers explicitly labeled
-  text = text.replace(
-    /\b(account\s*(?:no|number|#)|a\/c\s*(?:no|number)?)\b(\s*[:=\-]?\s*)(\d{9,18})/gi,
-    "$1$2[REDACTED_ACCOUNT]"
-  );
-
-  return text;
-}
 
 /**
  * Extracts source-tagged structured facts ({ key, value, source }) from document text.
@@ -82,9 +59,17 @@ function extractFactsFromText(rawText, fileName) {
   if (nameMatch) {
     addFact("name", nameMatch[1]);
   } else {
-    const firstLine = safeText.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "";
-    if (/^[A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z.]*){1,3}$/.test(firstLine) && firstLine.length <= 40) {
-      addFact("name", firstLine);
+    const topLines = safeText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 5);
+    for (const rawLine of topLines) {
+      const candidate = rawLine.split(/[|•·]/)[0].trim();
+      if (
+        /^[A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z.]*){1,3}$/.test(candidate) &&
+        candidate.length <= 40 &&
+        !/^(resume|curriculum\s+vitae|cv|profile|summary|contact|education|skills)$/i.test(candidate)
+      ) {
+        addFact("name", candidate);
+        break;
+      }
     }
   }
 
@@ -307,38 +292,75 @@ class SafeFolderStore {
     return await job;
   }
 
-  async extractTextFromFile(filePath, ext) {
+  async extractPagesFromFile(filePath, ext) {
     if (SUPPORTED_TXT.has(ext)) {
-      return fs.readFileSync(filePath, "utf8");
+      const txt = fs.readFileSync(filePath, "utf8");
+      return { pages: [txt], readMethod: "DOM" };
     }
 
     if (SUPPORTED_PDF.has(ext)) {
       const buf = fs.readFileSync(filePath);
-      // Copy into a zero-offset Uint8Array so pdf-parse works reliably on small (<4KB) PDFs in Node 22+
-      const parsed = await pdfParse(Uint8Array.from(buf));
-      const text = (parsed && parsed.text) ? parsed.text.trim() : "";
+      const pages = [];
+      let fullText = "";
+      try {
+        const parsed = await pdfParse(Uint8Array.from(buf), {
+          pagerender: async (pageData) => {
+            const tc = await pageData.getTextContent();
+            // Preserve approximate line breaks by tracking Y coordinate jumps
+            let lastY = null;
+            let lines = [];
+            let cur = [];
+            for (const it of tc.items || []) {
+              const y = Array.isArray(it.transform) ? Math.round(it.transform[5]) : null;
+              if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
+                lines.push(cur.join(" ").replace(/\s+/g, " ").trim());
+                cur = [];
+              }
+              if (it.str) cur.push(it.str);
+              lastY = y;
+            }
+            if (cur.length) lines.push(cur.join(" ").replace(/\s+/g, " ").trim());
+            const pageStr = lines.filter(Boolean).join("\n").trim();
+            pages.push(pageStr);
+            return pageStr;
+          }
+        });
+        fullText = (parsed && parsed.text) ? parsed.text.trim() : "";
+      } catch (_) {
+        const parsed = await pdfParse(Uint8Array.from(buf));
+        fullText = (parsed && parsed.text) ? parsed.text.trim() : "";
+      }
 
-      // If scanned/image-only PDF (<20 chars extracted), extract embedded JPEG scan and run Tesseract OCR!
-      if (text.replace(/\s+/g, "").length < 20) {
+      const combinedLen = (pages.join("\n") || fullText).replace(/\s+/g, "").length;
+      if (combinedLen < 20) {
         const jpegs = this.extractEmbeddedJpegsFromPdf(buf);
         if (jpegs.length > 0) {
           console.log(`[files] Scanned PDF detected (${path.basename(filePath)}) — running OCR on ${jpegs.length} page image(s)...`);
-          const ocrParts = [];
+          const ocrPages = [];
           for (const jpg of jpegs) {
             const pageText = await this.runOcrQueued(jpg);
-            if (pageText) ocrParts.push(pageText);
+            if (pageText) ocrPages.push(pageText.trim());
           }
-          return ocrParts.join("\n").trim();
+          return { pages: ocrPages.length ? ocrPages : [""], readMethod: "SCREENSHOT" };
         }
       }
-      return text;
+      return {
+        pages: pages.length > 0 ? pages : [fullText],
+        readMethod: "DOM"
+      };
     }
 
     if (SUPPORTED_IMG.has(ext)) {
-      return await this.runOcrQueued(filePath);
+      const ocrText = await this.runOcrQueued(filePath);
+      return { pages: [ocrText], readMethod: "SCREENSHOT" };
     }
 
-    return "";
+    return { pages: [""], readMethod: "NONE" };
+  }
+
+  async extractTextFromFile(filePath, ext) {
+    const { pages } = await this.extractPagesFromFile(filePath, ext);
+    return pages.join("\n\n").trim();
   }
 
   async indexFile(filePath, origin = "vault") {
@@ -348,9 +370,26 @@ class SafeFolderStore {
 
     const name = path.basename(resolved);
     try {
-      const raw = await this.extractTextFromFile(resolved, ext);
-      const redacted = redactSensitiveText(raw).replace(/\r\n/g, "\n").trim();
+      const { pages: rawPages, readMethod } = await this.extractPagesFromFile(resolved, ext);
+      const redactedPages = rawPages.map((p) => redactSensitiveText(p).replace(/\r\n/g, "\n").trim());
+      const redacted = redactedPages.filter(Boolean).join("\n\n").trim();
+      const blocks = buildBlocksFromDocumentPages(redactedPages, `doc:${name}`);
+      const entities = extractTypedEntitiesFromBlocks(blocks);
+
+      // Keep backward-compatible fields[] for Quick-Fill Pocket & /docs/facts, enriched by universal entities
       const fields = extractFactsFromText(redacted, name);
+      const seenKeys = new Set(fields.map((f) => `${f.key}::${f.value.toLowerCase()}`));
+      for (const ent of entities) {
+        if (!ent.label || !ent.displayValue) continue;
+        const k = ent.label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 32);
+        if (!k) continue;
+        const sig = `${k}::${ent.displayValue.toLowerCase()}`;
+        if (!seenKeys.has(sig) && fields.length < 40) {
+          seenKeys.add(sig);
+          fields.push({ key: k, value: ent.displayValue, source: name });
+        }
+      }
+
       const snippet = redacted.replace(/\s+/g, " ").slice(0, 220) || `(Indexed ${ext.toUpperCase()} file: ${name})`;
 
       const record = {
@@ -358,7 +397,11 @@ class SafeFolderStore {
         path: resolved,
         ext,
         origin,
+        pages: redactedPages,
         text: redacted,
+        blocks,
+        entities,
+        readMethod,
         snippet,
         fields,
         indexedAt: new Date().toISOString(),
@@ -367,7 +410,7 @@ class SafeFolderStore {
       };
 
       this.filesMap.set(resolved, record);
-      console.log(`[files] Indexed ${name} (${origin}) -> ${fields.length} facts`);
+      console.log(`[files] Indexed ${name} (${origin}) -> ${blocks.length} blocks, ${entities.length} entities, ${fields.length} facts`);
       return record;
     } catch (err) {
       const record = {
@@ -375,7 +418,11 @@ class SafeFolderStore {
         path: resolved,
         ext,
         origin,
+        pages: [],
         text: "",
+        blocks: [],
+        entities: [],
+        readMethod: "NONE",
         snippet: `Could not read ${name}: ${err.message}`,
         fields: [],
         indexedAt: new Date().toISOString(),
@@ -386,6 +433,18 @@ class SafeFolderStore {
       console.warn(`[files] Failed to index ${name}:`, err.message);
       return record;
     }
+  }
+
+  /**
+   * Returns all Vault documents in the unified V2 SourceProfile schema
+   * (same schema used for browser tabs — zero Vault gate!).
+   */
+  getSourceProfiles() {
+    const profiles = [];
+    for (const record of this.filesMap.values()) {
+      profiles.push(buildDocumentSourceProfile(record));
+    }
+    return profiles;
   }
 
   getAllFacts() {

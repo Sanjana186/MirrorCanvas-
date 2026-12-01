@@ -166,10 +166,94 @@ function createPreviewPortBridge() {
   };
 }
 
-const port =
-  typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.connect === "function"
-    ? chrome.runtime.connect({ name: "cdp-stream" })
-    : createPreviewPortBridge();
+function createResilientCdpPort() {
+  if (!(typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.connect === "function")) {
+    return createPreviewPortBridge();
+  }
+
+  const messageListeners = new Set();
+  let rawPort = null;
+  let keepaliveTimer = null;
+
+  function attachPort() {
+    if (!chrome.runtime || !chrome.runtime.id) {
+      if (typeof setHudBadge === "function") setHudBadge("red", "RELOAD TAB");
+      if (typeof hudMessage !== "undefined" && hudMessage) {
+        hudMessage.textContent = "Extension was reloaded — press F5 to refresh this MirrorCanvas tab.";
+      }
+      return null;
+    }
+    try {
+      rawPort = chrome.runtime.connect({ name: "cdp-stream" });
+      rawPort.onMessage.addListener((m) => {
+        for (const fn of messageListeners) {
+          try {
+            fn(m);
+          } catch (_) {}
+        }
+      });
+      rawPort.onDisconnect.addListener(() => {
+        rawPort = null;
+        // Auto-reconnect after MV3 5-minute port rotation if extension context is still valid
+        if (chrome.runtime && chrome.runtime.id) {
+          setTimeout(() => {
+            if (!rawPort) attachPort();
+          }, 250);
+        } else {
+          if (typeof setHudBadge === "function") setHudBadge("red", "RELOAD TAB");
+          if (typeof hudMessage !== "undefined" && hudMessage) {
+            hudMessage.textContent = "Extension was reloaded — press F5 to refresh this MirrorCanvas tab.";
+          }
+        }
+      });
+      return rawPort;
+    } catch (_) {
+      rawPort = null;
+      return null;
+    }
+  }
+
+  attachPort();
+
+  // Keep Chrome MV3 service worker alive while MirrorCanvas tab is open
+  keepaliveTimer = setInterval(() => {
+    try {
+      if (!rawPort && chrome.runtime && chrome.runtime.id) attachPort();
+      if (rawPort) rawPort.postMessage({ type: "PING" });
+    } catch (_) {
+      rawPort = null;
+      attachPort();
+    }
+  }, 20000);
+
+  return {
+    postMessage(msg) {
+      if (!rawPort) attachPort();
+      if (!rawPort) return;
+      try {
+        rawPort.postMessage(msg);
+      } catch (_) {
+        rawPort = null;
+        attachPort();
+        if (rawPort) {
+          try {
+            rawPort.postMessage(msg);
+          } catch (_) {}
+        }
+      }
+    },
+    onMessage: {
+      addListener(fn) {
+        messageListeners.add(fn);
+      },
+      removeListener(fn) {
+        messageListeners.delete(fn);
+      }
+    }
+  };
+}
+
+const port = createResilientCdpPort();
 
 const viewportStage = document.getElementById("viewportStage");
 const tilesContainer = document.getElementById("tilesContainer");
@@ -617,6 +701,7 @@ class TileInstance {
     window.addEventListener("pointerup", (e) => {
       if (!isPointerDown) return;
       isPointerDown = false;
+      if (this.mode === "desktop") return;
 
       const rect = this.canvas.getBoundingClientRect();
       const ratioX = (e.clientX - rect.left) / rect.width;
@@ -630,36 +715,38 @@ class TileInstance {
       });
     });
 
-    // Native Wheel Scroll Relay
-    let scrollRaf = null;
+    // Native Wheel Scroll Relay (32ms coalescing for zero-lag scrolling)
+    let scrollTimer = null;
     let pendingDeltaX = 0;
     let pendingDeltaY = 0;
+    let lastWheelRatioX = 0.5;
+    let lastWheelRatioY = 0.5;
 
     this.canvas.addEventListener(
       "wheel",
       (e) => {
         e.preventDefault();
         const rect = this.canvas.getBoundingClientRect();
-        const ratioX = (e.clientX - rect.left) / rect.width;
-        const ratioY = (e.clientY - rect.top) / rect.height;
+        lastWheelRatioX = (e.clientX - rect.left) / rect.width;
+        lastWheelRatioY = (e.clientY - rect.top) / rect.height;
 
         pendingDeltaX += e.deltaX;
         pendingDeltaY += e.deltaY;
 
-        if (!scrollRaf) {
-          scrollRaf = requestAnimationFrame(() => {
+        if (!scrollTimer) {
+          scrollTimer = setTimeout(() => {
             port.postMessage({
               type: "SCROLL",
               tileId: this.id,
-              ratioX,
-              ratioY,
+              ratioX: lastWheelRatioX,
+              ratioY: lastWheelRatioY,
               deltaX: pendingDeltaX,
               deltaY: pendingDeltaY
             });
             pendingDeltaX = 0;
             pendingDeltaY = 0;
-            scrollRaf = null;
-          });
+            scrollTimer = null;
+          }, 32);
         }
       },
       { passive: false }
@@ -1111,12 +1198,27 @@ class TileInstance {
     });
   }
 
-  // Frame Renderer with dynamic aspect ratio blitting
-  renderFrame(base64Data, metadata) {
+  // Latest-frame-wins renderer (drops stale frames if decode is still busy — zero frame backlog lag)
+  renderFrame(base64Data) {
     this.loader.style.display = "none";
+    if (this.decodingFrame) {
+      this.pendingFrameData = base64Data;
+      return;
+    }
+    this.decodingFrame = true;
+    const finish = () => {
+      this.decodingFrame = false;
+      if (this.pendingFrameData) {
+        const next = this.pendingFrameData;
+        this.pendingFrameData = null;
+        this.renderFrame(next);
+      }
+    };
     this.img.onload = () => {
       this.drawCurrentImage();
+      finish();
     };
+    this.img.onerror = finish;
     this.img.src = "data:image/jpeg;base64," + base64Data;
   }
 }
@@ -1157,7 +1259,13 @@ function renderTileRail() {
 }
 
 function setFocusedTile(tileId) {
+  const alreadyFocused = focusedTileId === tileId;
   focusedTileId = tileId;
+  if (alreadyFocused) {
+    const cur = tiles.get(tileId);
+    if (cur && cur.canvas) cur.canvas.focus({ preventScroll: true });
+    return;
+  }
   for (const [id, tile] of tiles.entries()) {
     if (id === tileId) {
       tile.card.classList.add("focused");
@@ -1173,7 +1281,6 @@ function setFocusedTile(tileId) {
   if (typeof updateQuickFillTargetLabel === "function") {
     updateQuickFillTargetLabel();
   }
-  evaluateProactiveCopilot();
 }
 
 // Dynamic Equal-Width Resizing: divides canvas width equally (100% / count) among visible tiles
@@ -1236,7 +1343,9 @@ function spawnTile(url, mode = currentDefaultMode) {
       type: "SPAWN_TILE",
       tileId,
       url: targetUrl,
-      mode
+      mode: tile.mode || mode,
+      width: tile.width,
+      height: tile.height
     });
   }
 
@@ -2108,6 +2217,9 @@ if (deviceFileInput) {
 let analyzeSeq = 0;
 let pendingManualAnalyze = false;
 const vaultDocPageState = new Map(); // docName -> { page, totalPages, text }
+const sourceScreenshotCache = new Map(); // tileId -> { url, data }
+const screenshotRequestedKey = new Set(); // `${tileId}::${url}` to avoid infinite Vision loops
+let lastMergedSnapshots = [];
 
 window.addEventListener("message", (ev) => {
   const d = ev.data;
@@ -2122,7 +2234,16 @@ window.addEventListener("message", (ev) => {
 
 async function analyzeTilesSnapshot(snapshotTiles) {
   if (!Array.isArray(snapshotTiles)) snapshotTiles = [];
-  const mergedTiles = [...snapshotTiles];
+  const mergedTiles = snapshotTiles.map((s) => {
+    const cachedShot = sourceScreenshotCache.get(s.tileId);
+    const shotData = cachedShot && cachedShot.url === s.url ? cachedShot.data : undefined;
+    return {
+      ...s,
+      focused: s.tileId === focusedTileId,
+      visible: true,
+      screenshotBase64: shotData
+    };
+  });
 
   // Include any open local Vault document tiles using the EXACT active page the user is viewing
   for (const [tId, tile] of tiles.entries()) {
@@ -2152,14 +2273,17 @@ async function analyzeTilesSnapshot(snapshotTiles) {
     mergedTiles.push({
       tileId: tId,
       url: tile.url,
+      isLocalDoc: true,
+      focused: tId === focusedTileId,
       title: `Open Document: ${docName}${pageLabel}`,
-      text: docText.slice(0, 2400),
+      text: docText.slice(0, 4000),
       inputs: [],
       actions: []
     });
   }
 
-  if (mergedTiles.length === 0) return;
+  lastMergedSnapshots = mergedTiles;
+  if (mergedTiles.length === 0 && !currentGoal) return;
   const isManual = pendingManualAnalyze;
   pendingManualAnalyze = false;
   const seq = ++analyzeSeq;
@@ -2177,45 +2301,86 @@ async function analyzeTilesSnapshot(snapshotTiles) {
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const res = await resp.json();
-    if (seq !== analyzeSeq) return;
+    if (seq !== analyzeSeq || res.stale) return;
 
     latestAnalysis = res;
 
+    // Selective Vision Fallback: ONLY capture screenshot when Agent 1 explicitly requests it
+    // for a non-sensitive weak-DOM tab (and max once per tileId+url)
+    if (Array.isArray(res.needsScreenshotTileIds) && res.needsScreenshotTileIds.length > 0) {
+      const targetId = res.needsScreenshotTileIds.find((id) => {
+        const snap = mergedTiles.find((m) => m.tileId === id);
+        if (!snap) return false;
+        const k = `${id}::${snap.url || ""}`;
+        if (screenshotRequestedKey.has(k)) return false;
+        screenshotRequestedKey.add(k);
+        return true;
+      });
+      if (targetId) {
+        logActivity("VISION", `Requesting safe screenshot fallback for weak-DOM tile ${targetId}`);
+        port.postMessage({ type: "CAPTURE_SOURCE_SCREENSHOT", tileId: targetId });
+      }
+    }
+
     if (res.activityLogEntry && res.activityLogEntry.details) {
       const verb =
-        res.type === "conflict" ? "ALERT" : res.type === "autofill" ? "READ" : "READ";
+        res.uiState === "INCOMPLETE" || res.type === "conflict" ? "ALERT" : "READ";
       logActivity(
         verb,
         `[${res.activityLogEntry.engine || "copilot"}] ${res.activityLogEntry.details}`
       );
     }
 
-    if (res.summary || res.message) {
-      if (res.type === "conflict") {
-        setHudBadge("red", "CONFLICT DETECTED");
-      } else if (res.type === "autofill") {
-        setHudBadge("green", "AUTOFILL READY");
-      } else if (res.type === "assisted_action") {
-        setHudBadge("yellow", "ASSISTED ACTION");
-      } else if (res.type === "compare") {
-        setHudBadge("yellow", "CROSS-TAB COMPARE");
+    // Honest UI States in HUD bar (never collapse 'not analyzed', 'all clear', and 'unreadable')
+    const uiState = res.uiState || "";
+    const findings = Array.isArray(res.findings) ? res.findings : [];
+    if (uiState === "WATCHING") {
+      setHudBadge("slate", "WATCHING");
+      hudMessage.textContent = res.checkedSummary || "Watching workspace — no cross-source task inferred yet.";
+    } else if (uiState === "CHECKED") {
+      setHudBadge("green", "CHECKED — NOTHING TO FLAG");
+      hudMessage.textContent = res.checkedSummary || "Checked active sources; no issues to flag.";
+    } else if (uiState === "INCOMPLETE") {
+      setHudBadge("red", "INCOMPLETE");
+      hudMessage.textContent =
+        (Array.isArray(res.limitations) && res.limitations[0]) ||
+        res.checkedSummary ||
+        "One or more relevant sources could not be read.";
+    } else if (uiState === "PARTIAL") {
+      setHudBadge("yellow", "PARTIAL READ");
+      hudMessage.textContent =
+        (Array.isArray(res.limitations) && res.limitations[0]) ||
+        res.checkedSummary ||
+        "Partial content extracted; conclusions are qualified.";
+    } else if (findings.length > 0) {
+      const top = findings[0];
+      if (top.type === "CONFLICT" || top.severity === "critical") {
+        setHudBadge("red", `${top.type} (${findings.length})`);
+      } else if (top.type === "GAP" || top.severity === "warning") {
+        setHudBadge("yellow", `${top.type} (${findings.length})`);
+      } else {
+        setHudBadge("green", `${top.type} (${findings.length})`);
       }
+      hudMessage.textContent = `${top.title} — ${top.message}`;
+    } else if (res.summary || res.message) {
       hudMessage.textContent = res.message || res.summary;
     }
 
     evaluateProactiveCopilot();
 
-    // Proactive ElevenLabs voice alert (with automatic window.speechSynthesis fallback on SPEAK_RESULT)
+    // Proactive ElevenLabs voice alert only for high-value findings (never spam on WATCHING)
+    const topFinding = findings[0];
+    const spokenText = topFinding ? `${topFinding.title}. ${topFinding.message}` : "";
     if (
       voiceEnabled &&
-      res.type &&
-      res.type !== "none" &&
-      res.message &&
-      res.message !== lastSpokenMessage
+      topFinding &&
+      (topFinding.severity === "critical" || topFinding.type === "CONFLICT" || topFinding.type === "ANSWER" || isManual) &&
+      spokenText &&
+      spokenText !== lastSpokenMessage
     ) {
-      lastSpokenMessage = res.message;
-      pendingSpeechText = res.message;
-      port.postMessage({ type: "SPEAK", text: res.message });
+      lastSpokenMessage = spokenText;
+      pendingSpeechText = spokenText.slice(0, 220);
+      port.postMessage({ type: "SPEAK", text: pendingSpeechText });
     }
   } catch (_) {
     // Graceful offline fallback if local-helper (127.0.0.1:4310) is not running
@@ -2524,29 +2689,163 @@ function renderInTileNudges(banners) {
   }
 }
 
+function buildV2BannersFromAnalysis(res) {
+  if (!res || res.version !== 2 || !Array.isArray(res.findings) || res.findings.length === 0) {
+    return [];
+  }
+
+  const out = [];
+  for (const f of res.findings) {
+    const idSeed = `v2:${f.type}:${f.title}:${f.groupId || ""}`;
+    if (dismissedBanners.has(idSeed) || approvedBanners.has(idSeed)) continue;
+
+    const act = f.action || null;
+    const targetTileId =
+      (act && act.tileId && tiles.has(act.tileId) && act.tileId) ||
+      (Array.isArray(f.evidence) &&
+        f.evidence.find((e) => e.source_id && tiles.has(e.source_id))?.source_id) ||
+      null;
+
+    let icon = ICONS.sparkles;
+    let severityClass = "info";
+    if (f.severity === "critical" || f.type === "CONFLICT") {
+      icon = ICONS.alertTriangle;
+      severityClass = "critical";
+    } else if (f.severity === "warning" || f.type === "GAP") {
+      icon = ICONS.alertTriangle;
+      severityClass = "warn";
+    } else if (f.type === "NEXT_STEP") {
+      icon = ICONS.fileText;
+    }
+
+    const evList = Array.isArray(f.evidence) ? f.evidence : [];
+    const hasApproveAction = Boolean(act && act.kind);
+    const approveLabel = act?.label || "Approve";
+    const inTilePrefix = f.type === "CONFLICT" ? "⚠️" : f.type === "GAP" ? "🔎" : "💡";
+
+    out.push({
+      id: idSeed,
+      tileId: targetTileId,
+      inTileText: `${inTilePrefix} ${f.title}`,
+      inTileBtnLabel: approveLabel.length <= 16 ? approveLabel : "Approve",
+      severity: severityClass,
+      sourceTag: `${icon}<span>${escapeHtml(f.type)}</span>`,
+      title: f.title,
+      preview: f.message,
+      reason: f.reason || "",
+      qualification: f.qualification || "",
+      evidence: evList,
+      hasApproveAction,
+      approveLabel,
+      onApprove: () => {
+        if (!act) return;
+        if (act.kind === "fill" && act.tileId && Array.isArray(act.fields)) {
+          port.postMessage({ type: "APPLY_FILL", tileId: act.tileId, fields: act.fields });
+          logActivity("FILLED", `Approved ${act.fields.length} field(s) on ${act.tileId}`);
+          setHudBadge("green", "AUTOFILL APPROVED");
+          hudMessage.textContent = "Injecting approved fields (never auto-submits)...";
+        } else if (act.kind === "prompt" && act.tileId && act.value) {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(String(act.value)).catch(() => {});
+          }
+          port.postMessage({ type: "ASSISTED_ACTION", tileId: act.tileId, value: act.value, text: act.value });
+          logActivity("FILLED", `Approved drafted prompt on ${act.tileId}`);
+          setHudBadge("green", "PROMPT SENT");
+          hudMessage.textContent = `Inserted & copied prompt: "${String(act.value).slice(0, 70)}..."`;
+        } else if (act.kind === "focus" && act.tileId && tiles.has(act.tileId)) {
+          setFocusedTile(act.tileId);
+          tiles.get(act.tileId)?.card.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+        }
+      }
+    });
+  }
+  return out;
+}
+
 function evaluateProactiveCopilot() {
   updateCheckoutFlashPill();
   if (!copilotBanners) return;
 
-  const banners = [];
-  const primaryBanner = buildBannerFromAnalysis(latestAnalysis);
-  if (primaryBanner) {
-    banners.push(primaryBanner);
+  let banners = [];
+  if (latestAnalysis && latestAnalysis.version === 2) {
+    banners = buildV2BannersFromAnalysis(latestAnalysis);
   } else {
-    banners.push(...getFallbackCopilotBanners());
+    const primaryBanner = buildBannerFromAnalysis(latestAnalysis);
+    if (primaryBanner) {
+      banners.push(primaryBanner);
+    } else {
+      banners.push(...getFallbackCopilotBanners());
+    }
   }
 
-  renderInTileNudges(banners);
+  renderInTileNudges(banners.slice(0, 2));
   copilotBanners.innerHTML = "";
+
+  // Render inspectable source readability & ignored-source transparency strip when V2 analysis is present
+  if (latestAnalysis && latestAnalysis.version === 2 && Array.isArray(latestAnalysis.sources) && latestAnalysis.sources.length > 0) {
+    const notable = latestAnalysis.sources.filter(
+      (s) =>
+        s.status === "INCLUDED" ||
+        s.readability?.status === "UNREADABLE" ||
+        s.readability?.status === "PARTIAL" ||
+        s.kind === "tab"
+    );
+    if (notable.length > 0) {
+      const strip = document.createElement("div");
+      strip.className = "v2-sources-strip";
+      const stateLabel = latestAnalysis.uiState === "CHECKED" ? "CHECKED — NOTHING TO FLAG" : latestAnalysis.uiState || "WATCHING";
+      strip.innerHTML = `<span style="font-weight:700;color:var(--slate-ink);">${escapeHtml(stateLabel)}:</span>`;
+      for (const s of notable.slice(0, 8)) {
+        const readSt = s.readability?.status || "READABLE";
+        const chip = document.createElement("span");
+        let cls = "v2-source-chip";
+        let tag = s.role || "SOURCE";
+        if (readSt === "UNREADABLE") {
+          cls += " unreadable";
+          tag = `UNREADABLE (${s.readability?.failureReason || "blocked"})`;
+        } else if (readSt === "PARTIAL") {
+          cls += " partial";
+          tag = `PARTIAL (${s.readability?.method || "partial"})`;
+        } else if (s.status === "IGNORED") {
+          cls += " ignored";
+          tag = "IGNORED";
+        }
+        chip.className = cls;
+        chip.title = `${s.title} • Role: ${s.role} • Readability: ${readSt} (${s.readability?.method || "NONE"})`;
+        const shortName = s.title.length > 24 ? s.title.slice(0, 24) + "…" : s.title;
+        chip.textContent = `${shortName} · ${tag}`;
+        strip.appendChild(chip);
+      }
+      copilotBanners.appendChild(strip);
+    }
+  }
 
   for (const banner of banners) {
     const el = document.createElement("div");
-    el.className = `copilot-banner${banner.severity === "warn" ? " warn" : ""}`;
+    el.className = `copilot-banner${banner.severity === "critical" ? " critical" : banner.severity === "warn" ? " warn" : ""}`;
     const approveBtnHtml = banner.hasApproveAction
       ? `<button type="button" class="banner-approve-btn">${ICONS.check}<span>${escapeHtml(
           banner.approveLabel || "Approve"
         )}</span></button>`
       : "";
+
+    const qualHtml = banner.qualification
+      ? `<div class="banner-qual">⚠️ ${escapeHtml(banner.qualification)}</div>`
+      : "";
+
+    let evidenceHtml = "";
+    if (Array.isArray(banner.evidence) && banner.evidence.length > 0) {
+      const items = banner.evidence
+        .map((ev) => {
+          const pageInfo = ev.page_number ? ` p.${ev.page_number}` : "";
+          const methodInfo = ev.read_method && ev.read_method !== "DOM" ? ` [${ev.read_method}]` : "";
+          return `<div class="banner-evidence-item"><span class="banner-evidence-src">${escapeHtml(
+            ev.source_title || ev.source_id
+          )}${escapeHtml(pageInfo)}${escapeHtml(methodInfo)}:</span> “${escapeHtml(ev.quote)}”</div>`;
+        })
+        .join("");
+      evidenceHtml = `<details class="banner-evidence"><summary>Verified evidence (${banner.evidence.length})</summary><div class="banner-evidence-list">${items}</div></details>`;
+    }
 
     el.innerHTML = `
       <div class="banner-main">
@@ -2554,7 +2853,9 @@ function evaluateProactiveCopilot() {
           <span class="banner-source-tag">${banner.sourceTag}</span>
           <span class="banner-title">${escapeHtml(banner.title)}</span>
         </div>
-        <div class="banner-preview" title="${escapeHtml(banner.preview)}">${escapeHtml(banner.preview)}</div>
+        <div class="banner-preview">${escapeHtml(banner.preview)}</div>
+        ${qualHtml}
+        ${evidenceHtml}
       </div>
       <div class="banner-actions">
         ${approveBtnHtml}
@@ -2760,6 +3061,18 @@ port.onMessage.addListener((m) => {
     }
   }
 
+  if (m.type === "SOURCE_SCREENSHOT_RESULT" && m.tileId) {
+    if (m.ok && m.data) {
+      const tile = tiles.get(m.tileId);
+      sourceScreenshotCache.set(m.tileId, { url: tile ? tile.url : "", data: m.data });
+      logActivity("VISION", `Captured safe screenshot for ${m.tileId} — re-running Agent 1 + Agent 2`);
+      pendingManualAnalyze = true;
+      analyzeTilesSnapshot(lastMergedSnapshots);
+    } else {
+      logActivity("VISION", `Screenshot skipped for ${m.tileId} (${m.reason || "unavailable"})`);
+    }
+  }
+
   if (m.type === "ERROR") {
     const tile = tiles.get(m.tileId);
     if (tile) {
@@ -2779,6 +3092,43 @@ urlInput.addEventListener("focus", () => {
   }
 });
 
+function isConversationalBoardQuestion(text = "") {
+  const s = String(text || "").trim();
+  if (!s || isLikelyUrl(s)) return false;
+  if (s.endsWith("?")) return true;
+  return /^(what|which|who|where|when|why|how|does|do|is|are|can|should|am\s+i|check|verify|compare|summarize|summarise|explain|find\s+any|tell\s+me)\b/i.test(s);
+}
+
+function askCurrentBoard(questionText) {
+  const q = String(questionText || "").trim();
+  if (!q) return;
+  currentGoal = q;
+  hideOmniSuggestions();
+  setHudBadge("yellow", "ASKING BOARD...");
+  hudMessage.textContent = `Analyzing open tabs & Vault for: "${q}"`;
+  pendingManualAnalyze = true;
+  logActivity("GOAL", `Explicit user question: "${q}"`);
+  if (tiles.size > 0) {
+    port.postMessage({ type: "EXTRACT_ALL_TILES" });
+  } else {
+    analyzeTilesSnapshot([]);
+  }
+}
+
+const askBoardBtn = document.getElementById("askBoardBtn");
+if (askBoardBtn) {
+  askBoardBtn.onclick = () => {
+    const val = urlInput.value.trim();
+    if (!val) {
+      urlInput.focus();
+      setHudBadge("slate", "ASK YOUR BOARD");
+      hudMessage.textContent = 'Type a question (e.g. "What am I missing here?") and click Ask.';
+      return;
+    }
+    askCurrentBoard(val);
+  };
+}
+
 spawnBtn.onclick = async () => {
   const val = urlInput.value.trim();
   if (!val) return;
@@ -2787,6 +3137,12 @@ spawnBtn.onclick = async () => {
     hideOmniSuggestions();
     spawnTile(val);
     urlInput.value = "";
+    return;
+  }
+
+  // If the user already has tiles open and asks a conversational question, answer it directly on the board!
+  if (tiles.size > 0 && isConversationalBoardQuestion(val)) {
+    askCurrentBoard(val);
     return;
   }
 
