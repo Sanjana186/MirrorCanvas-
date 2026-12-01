@@ -282,6 +282,7 @@ class TileInstance {
   constructor(tileId, initialUrl, initialMode = currentDefaultMode) {
     this.id = tileId;
     this.url = initialUrl;
+    this.isLocalDoc = initialUrl.startsWith(`${HELPER_BASE_URL}/docs/view`);
     this.mode = initialMode;
     this.tabId = null;
     this.width = initialMode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width;
@@ -328,8 +329,9 @@ class TileInstance {
         </div>
       </div>
       <div class="canvas-container">
-        <canvas width="${this.width}" height="${this.height}" tabindex="0"></canvas>
-        <div class="loader-overlay">
+        ${this.isLocalDoc ? `<iframe src="${initialUrl}" style="width:100%;height:100%;border:0;background:#0f172a;display:block;position:relative;z-index:2;"></iframe>` : ""}
+        <canvas width="${this.width}" height="${this.height}" tabindex="0" style="${this.isLocalDoc ? "display:none;" : ""}"></canvas>
+        <div class="loader-overlay" style="${this.isLocalDoc ? "display:none;" : ""}">
           <div class="spinner"></div>
           <p>Connecting CDP stream...</p>
         </div>
@@ -821,12 +823,14 @@ function spawnTile(url, mode = currentDefaultMode) {
   layoutEqualWidths(true);
   tile.card.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "end" });
 
-  port.postMessage({
-    type: "SPAWN_TILE",
-    tileId,
-    url: targetUrl,
-    mode
-  });
+  if (!tile.isLocalDoc) {
+    port.postMessage({
+      type: "SPAWN_TILE",
+      tileId,
+      url: targetUrl,
+      mode
+    });
+  }
 
   return tileId;
 }
