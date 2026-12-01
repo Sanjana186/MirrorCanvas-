@@ -468,10 +468,10 @@ chrome.runtime.onConnect.addListener((port) => {
 
       await sendCdp(tabId, "Page.startScreencast", {
         format: "jpeg",
-        quality: 60,
+        quality: 50,
         maxWidth: width,
         maxHeight: height,
-        everyNthFrame: 2
+        everyNthFrame: 3
       });
 
       await sendCdp(tabId, "Page.navigate", { url: targetUrl });
@@ -587,7 +587,7 @@ chrome.runtime.onConnect.addListener((port) => {
       await cleanupAllTiles();
     }
 
-    // 3. RELAY CLICKS (Fast native CDP click + immediate frame refresh)
+    // 3. RELAY CLICKS (Non-blocking instant CDP click)
     if (msg.type === "CLICK") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -596,85 +596,44 @@ chrome.runtime.onConnect.addListener((port) => {
         const curH = tile.height || MOBILE_VIEWPORT.height;
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
+        const clickTime = Date.now();
 
-        try {
-          await sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
-            type: "mouseMoved",
-            x,
-            y
-          });
-          await sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
-            type: "mousePressed",
-            x,
-            y,
-            button: "left",
-            clickCount: 1
-          });
-          await sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
-            type: "mouseReleased",
-            x,
-            y,
-            button: "left",
-            clickCount: 1
-          });
+        (async () => {
+          await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+          await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+          await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
           setTimeout(() => {
-            sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 65 }).then((res) => {
-              if (res && res.data) {
-                tile.lastFrameAt = Date.now();
-                port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
-              }
-            }).catch(() => {});
-          }, 120);
-        } catch (_) {}
+            if ((tile.lastFrameAt || 0) < clickTime) {
+              sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 55 }).then((res) => {
+                if (res && res.data) {
+                  tile.lastFrameAt = Date.now();
+                  port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
+                }
+              }).catch(() => {});
+            }
+          }, 250);
+        })().catch(() => {});
       }
     }
 
-    // 4. RELAY SCROLL
+    // 4. RELAY SCROLL (Instant 0ms mouseWheel — never queues synthesizeScrollGesture)
     if (msg.type === "SCROLL") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
         const curW = tile.width || MOBILE_VIEWPORT.width;
         const curH = tile.height || MOBILE_VIEWPORT.height;
-        const scrollY = Math.round(msg.deltaY);
+        const scrollY = Math.round(msg.deltaY || 0);
         const scrollX = Math.round(msg.deltaX || 0);
-
-        chrome.scripting
-          .executeScript({
-            target: { tabId: tile.tabId },
-            func: (dy, dx) => {
-              window.scrollBy({ top: dy, left: dx, behavior: "instant" });
-              if (document.scrollingElement) {
-                document.scrollingElement.scrollTop += dy;
-              }
-              const active = document.activeElement;
-              if (active && active.scrollHeight > active.clientHeight) {
-                active.scrollTop += dy;
-              }
-            },
-            args: [scrollY, scrollX]
-          })
-          .catch(() => {});
-
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
 
-        sendCdp(tile.tabId, "Input.synthesizeScrollGesture", {
+        sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
+          type: "mouseWheel",
           x,
           y,
-          yDistance: -scrollY,
-          xDistance: -scrollX,
-          speed: 800
+          deltaX: scrollX,
+          deltaY: scrollY
         }).catch(() => {});
-
-        setTimeout(() => {
-          sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 80 }).then(
-            (res) => {
-              if (res && res.data) {
-                port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
-              }
-            }
-          ).catch(() => {});
-        }, 50);
       }
     }
 
