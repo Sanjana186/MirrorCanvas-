@@ -1,0 +1,8 @@
+# Secrets & local-only configs (NEVER commit)
+.env
+.env.*
+voice-config.local.js
+local-helper/.env
+local-helper/ai-cache.json
+node_modules/
+.DS_Store

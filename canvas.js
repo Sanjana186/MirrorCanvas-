@@ -1,3 +1,4 @@
+const HELPER_BASE_URL = "http://127.0.0.1:4310";
 const MOBILE_VIEWPORT = { width: 412, height: 600 };
 const DESKTOP_VIEWPORT = { width: 850, height: 620 };
 const WIDE_VIEWPORT = { width: 1024, height: 650 };
@@ -18,7 +19,9 @@ const ICONS = {
   fileText: `<svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>`,
   alertTriangle: `<svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`,
   shoppingBag: `<svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>`,
-  check: `<svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`
+  check: `<svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
+  volumeOn: `<svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`,
+  volumeOff: `<svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
 };
 
 function setHudBadge(color, text) {
@@ -27,13 +30,10 @@ function setHudBadge(color, text) {
   hudBadge.innerHTML = `<span class="badge-dot"></span><span>${escapeHtml(text)}</span>`;
 }
 
-function createPortBridge() {
-  if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.connect === "function") {
-    return chrome.runtime.connect({ name: "cdp-stream" });
-  }
-
+function createPreviewPortBridge() {
   // Localhost UI preview shim when opened outside chrome-extension://
   const listeners = new Set();
+  let mockVoiceEnabled = true;
   const emit = (payload) => {
     for (const fn of listeners) {
       try {
@@ -77,6 +77,24 @@ function createPortBridge() {
     ctx.fillText(`Viewport: ${w} x ${h}px`, 34, 144);
   }
 
+  function emitMockSnapshots() {
+    const snapshots = Array.from(tiles.values()).map((t) => ({
+      tileId: t.id,
+      url: t.url || "",
+      title: t.getDomain(t.url || ""),
+      text: "",
+      inputs: [
+        { id: "mc-in-0", tag: "input", type: "text", name: "name", label: "Full Name", value: "" },
+        { id: "mc-in-1", tag: "input", type: "email", name: "email", label: "Email Address", value: "" },
+        { id: "mc-in-2", tag: "input", type: "tel", name: "phone", label: "Phone Number", value: "" }
+      ],
+      actions: []
+    }));
+    if (snapshots.length > 0) {
+      emit({ type: "TILES_SNAPSHOT", tiles: snapshots });
+    }
+  }
+
   return {
     onMessage: {
       addListener(fn) {
@@ -90,39 +108,64 @@ function createPortBridge() {
         setTimeout(() => {
           emit({ type: "TILE_READY", tileId: msg.tileId, tabId: Date.now(), url: msg.url, mode: msg.mode });
           paintPreviewCanvas(msg.tileId, msg.url, w, h, msg.mode);
+          if (CHECKOUT_PATTERN.test(msg.url || "")) {
+            emit({ type: "PAYMENT_DETECTED", tileId: msg.tileId, url: msg.url });
+          }
+          setTimeout(emitMockSnapshots, 180);
         }, 80);
+      } else if (msg.type === "SPAWN_BATCH" && Array.isArray(msg.sites)) {
+        msg.sites.slice(0, 4).forEach((site, idx) => {
+          const tId = site.tileId || "tile_" + Math.random().toString(36).substring(2, 9);
+          const mode = site.mode || "desktop";
+          const w = mode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width;
+          const h = mode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height;
+          setTimeout(() => {
+            emit({ type: "TILE_READY", tileId: tId, tabId: Date.now() + idx, url: site.url, mode });
+            paintPreviewCanvas(tId, site.url, w, h, mode);
+            if (idx === msg.sites.slice(0, 4).length - 1) {
+              setTimeout(emitMockSnapshots, 180);
+            }
+          }, 80 * (idx + 1));
+        });
       } else if (msg.type === "SET_VIEWPORT") {
         setTimeout(() => {
           emit({ type: "VIEWPORT_UPDATED", tileId: msg.tileId });
           const tile = tiles.get(msg.tileId);
           paintPreviewCanvas(msg.tileId, tile?.url || "", msg.width, msg.height, msg.mode);
         }, 80);
-      } else if (msg.type === "EXTRACT_CONTEXT") {
-        const tile = tiles.get(msg.tileId);
+      } else if (msg.type === "EXTRACT_ALL_TILES") {
+        setTimeout(emitMockSnapshots, 80);
+      } else if (msg.type === "APPLY_FILL") {
+        const results = (Array.isArray(msg.fields) ? msg.fields : []).map((f) => ({ id: f.id, ok: true }));
         setTimeout(() => {
-          emit({
-            type: "CONTEXT_SNAPSHOT",
-            tileId: msg.tileId,
-            url: tile?.url || "",
-            title: tile?.getDomain(tile?.url || "") || "",
-            text: "",
-            formFields: [{ name: "name" }, { name: "email" }, { name: "phone" }, { name: "id" }]
-          });
-        }, 120);
-      } else if (msg.type === "FILL_FIELDS") {
-        setTimeout(() => {
-          emit({
-            type: "FILL_RESULT",
-            tileId: msg.tileId,
-            filledCount: Array.isArray(msg.fields) ? msg.fields.length : 4
-          });
+          emit({ type: "FILL_RESULT", tileId: msg.tileId, results });
         }, 80);
+      } else if (msg.type === "ASSISTED_ACTION") {
+        setTimeout(() => {
+          emit({ type: "ASSISTED_ACTION_RESULT", tileId: msg.tileId, ok: true });
+        }, 80);
+      } else if (msg.type === "UPLOAD_FILE") {
+        setTimeout(() => {
+          emit({ type: "UPLOAD_RESULT", tileId: msg.tileId, ok: true });
+        }, 80);
+      } else if (msg.type === "TOGGLE_VOICE") {
+        mockVoiceEnabled = typeof msg.enabled === "boolean" ? msg.enabled : !mockVoiceEnabled;
+        setTimeout(() => {
+          emit({ type: "VOICE_STATE", enabled: mockVoiceEnabled });
+        }, 30);
+      } else if (msg.type === "SPEAK") {
+        setTimeout(() => {
+          emit({ type: "SPEAK_RESULT", ok: mockVoiceEnabled });
+        }, 30);
       }
     }
   };
 }
 
-const port = createPortBridge();
+const port =
+  typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.connect === "function"
+    ? chrome.runtime.connect({ name: "cdp-stream" })
+    : createPreviewPortBridge();
 
 const viewportStage = document.getElementById("viewportStage");
 const tilesContainer = document.getElementById("tilesContainer");
@@ -155,10 +198,13 @@ const globalDesktopBtn = document.getElementById("globalDesktopBtn");
 const openFileSearchBtn = document.getElementById("openFileSearchBtn");
 const attachedFileChip = document.getElementById("attachedFileChip");
 const fileSearchModal = document.getElementById("fileSearchModal");
+const fileSearchSubtitle = document.getElementById("fileSearchSubtitle");
 const closeFileSearchBtn = document.getElementById("closeFileSearchBtn");
 const fileSearchInput = document.getElementById("fileSearchInput");
 const deviceFileInput = document.getElementById("deviceFileInput");
 const fileSearchResults = document.getElementById("fileSearchResults");
+const voiceToggleBtn = document.getElementById("voiceToggleBtn");
+const voiceToggleLabel = document.getElementById("voiceToggleLabel");
 const activityDrawer = document.getElementById("activityDrawer");
 const activityToggleBtn = document.getElementById("activityToggleBtn");
 const collapseActivityBtn = document.getElementById("collapseActivityBtn");
@@ -167,18 +213,40 @@ const activityFeed = document.getElementById("activityFeed");
 const activityCount = document.getElementById("activityCount");
 const activityEdgeCount = document.getElementById("activityEdgeCount");
 
-// Active Tiles, Parked Shelf & Local Mock Copilot State
+// Active Tiles, Parked Shelf & Cross-Tab Copilot State
 const tiles = new Map(); // tileId -> TileInstance
 const parkedTiles = new Map(); // tileId -> { id, url, mode, title }
-const tileContexts = new Map(); // tileId -> { url, title, text, formFields }
+const tileContexts = new Map(); // tileId -> { url, title, text, inputs, actions }
+const paymentDetectedTiles = new Map(); // tileId -> paymentUrl
 const dismissedBanners = new Set();
 const approvedBanners = new Set();
 const activityEntries = [];
 let selectedLocalFile = null;
+let pendingFileChooser = null; // { tileId, backendNodeId, mode } when FILE_CHOOSER_OPENED fires
+let currentGoal = "";
+let latestAnalysis = null;
+let voiceEnabled = true;
+let lastSpokenMessage = "";
 let activeSuggestions = [];
 let activeCheckoutTileId = null;
 let focusedTileId = null;
 let currentDefaultMode = "desktop";
+
+function renderVoiceToggleState() {
+  if (!voiceToggleBtn) return;
+  voiceToggleBtn.classList.toggle("active", voiceEnabled);
+  voiceToggleBtn.classList.toggle("muted", !voiceEnabled);
+  voiceToggleBtn.setAttribute("aria-pressed", String(voiceEnabled));
+  voiceToggleBtn.innerHTML = `${voiceEnabled ? ICONS.volumeOn : ICONS.volumeOff}<span id="voiceToggleLabel">${
+    voiceEnabled ? "Voice" : "Muted"
+  }</span>`;
+}
+
+if (voiceToggleBtn) {
+  voiceToggleBtn.onclick = () => {
+    port.postMessage({ type: "TOGGLE_VOICE" });
+  };
+}
 
 // Global View Mode Toggle (Default Spawn Mode)
 if (globalMobileBtn && globalDesktopBtn) {
@@ -675,6 +743,9 @@ function setFocusedTile(tileId) {
       tile.card.classList.remove("focused");
     }
   }
+  if (tileId) {
+    port.postMessage({ type: "SET_ACTIVE_TILE", tileId });
+  }
   renderTileRail();
   evaluateProactiveCopilot();
 }
@@ -751,6 +822,10 @@ function destroyTile(tileId) {
   tile.card.remove();
   tiles.delete(tileId);
   tileContexts.delete(tileId);
+  paymentDetectedTiles.delete(tileId);
+  if (pendingFileChooser && pendingFileChooser.tileId === tileId) {
+    pendingFileChooser = null;
+  }
   refreshTileIndices();
 
   port.postMessage({ type: "CLOSE_TILE", tileId });
@@ -853,6 +928,9 @@ function clearAllTiles() {
   tiles.clear();
   parkedTiles.clear();
   tileContexts.clear();
+  paymentDetectedTiles.clear();
+  pendingFileChooser = null;
+  latestAnalysis = null;
   dismissedBanners.clear();
   approvedBanners.clear();
   focusedTileId = null;
@@ -893,12 +971,21 @@ function updateUIState() {
 }
 
 // ============================================================
-// TOP #OMNI BAR: LOCAL MOCK GOAL -> SUGGESTED SITE PILLS
+// TOP #OMNI BAR: /intent-urls + MULTI-SITE GOAL OPEN
 // ============================================================
 function isLikelyUrl(input) {
   const s = (input || "").trim();
   if (!s || /\s/.test(s)) return false;
   return /^https?:\/\//i.test(s) || /^[a-z0-9-]+(\.[a-z0-9-]+)+([/:?#].*)?$/i.test(s);
+}
+
+function getDomainBadge(urlStr) {
+  try {
+    const u = new URL(/^https?:\/\//i.test(urlStr) ? urlStr : "https://" + urlStr);
+    return u.hostname.replace(/^www\./i, "");
+  } catch (_) {
+    return "Site";
+  }
 }
 
 function getMockOmniPlan(goalRaw) {
@@ -974,15 +1061,49 @@ function getMockOmniPlan(goalRaw) {
   };
 }
 
+let omniDebounceTimer = null;
+let omniRequestSeq = 0;
+let lastResolvedGoal = "";
+
+async function fetchIntentSites(goalRaw) {
+  const goal = (goalRaw || "").trim();
+  if (!goal || isLikelyUrl(goal)) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3500);
+  try {
+    const resp = await fetch(`${HELPER_BASE_URL}/intent-urls`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({ goal })
+    });
+    clearTimeout(timeout);
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (data && Array.isArray(data.sites) && data.sites.length > 0) {
+      return data.sites.map((s) => ({
+        label: s.label || getDomainBadge(s.url),
+        url: s.url,
+        badge: getDomainBadge(s.url)
+      }));
+    }
+  } catch (_) {
+    clearTimeout(timeout);
+  }
+  return null;
+}
+
 function hideOmniSuggestions() {
   activeSuggestions = [];
+  lastResolvedGoal = "";
   if (omniSuggestions) omniSuggestions.classList.add("hidden");
   if (omniPills) omniPills.innerHTML = "";
 }
 
-function renderOmniSuggestions(goal) {
-  const plan = getMockOmniPlan(goal);
-  activeSuggestions = plan.suggestions;
+function paintOmniSuggestionsList(intentLabel, suggestions, goalText) {
+  activeSuggestions = suggestions;
+  lastResolvedGoal = goalText;
 
   if (!omniSuggestions || !omniPills || activeSuggestions.length === 0) {
     hideOmniSuggestions();
@@ -990,7 +1111,7 @@ function renderOmniSuggestions(goal) {
   }
 
   if (omniSuggestionsLabel) {
-    omniSuggestionsLabel.textContent = plan.intentLabel;
+    omniSuggestionsLabel.textContent = intentLabel;
   }
   if (openAllBtn) {
     openAllBtn.innerHTML = `${ICONS.zap}<span>Open All (${activeSuggestions.length})</span>`;
@@ -1002,8 +1123,11 @@ function renderOmniSuggestions(goal) {
     pill.type = "button";
     pill.className = "omni-pill";
     pill.title = `Spawn ${item.url}`;
-    pill.innerHTML = `<span>${item.label}</span><span class="omni-pill-badge">${item.badge}</span>`;
+    pill.innerHTML = `<span>${escapeHtml(item.label)}</span><span class="omni-pill-badge">${escapeHtml(
+      item.badge || getDomainBadge(item.url)
+    )}</span>`;
     pill.onclick = () => {
+      currentGoal = goalText || currentGoal;
       spawnTile(item.url, currentDefaultMode);
       hideOmniSuggestions();
       urlInput.value = "";
@@ -1014,9 +1138,35 @@ function renderOmniSuggestions(goal) {
   omniSuggestions.classList.remove("hidden");
 }
 
-function openAllSuggested() {
-  if (activeSuggestions.length === 0) return;
-  const toOpen = [...activeSuggestions];
+function renderOmniSuggestions(goalRaw) {
+  const goal = (goalRaw || "").trim();
+  if (!goal || isLikelyUrl(goal)) {
+    clearTimeout(omniDebounceTimer);
+    hideOmniSuggestions();
+    return;
+  }
+
+  // Show instant fallback pills first, then upgrade with /intent-urls
+  const fallbackPlan = getMockOmniPlan(goal);
+  paintOmniSuggestionsList(fallbackPlan.intentLabel, fallbackPlan.suggestions, goal);
+
+  clearTimeout(omniDebounceTimer);
+  const seq = ++omniRequestSeq;
+  omniDebounceTimer = setTimeout(async () => {
+    const helperSites = await fetchIntentSites(goal);
+    if (seq !== omniRequestSeq || urlInput.value.trim() !== goal) return;
+    if (helperSites && helperSites.length > 0) {
+      paintOmniSuggestionsList(`Goal Plan: ${goal}`, helperSites, goal);
+    }
+  }, 240);
+}
+
+function openSitesForGoal(sites, goalText) {
+  if (!Array.isArray(sites) || sites.length === 0) return;
+  if (goalText) {
+    currentGoal = goalText;
+  }
+  const toOpen = [...sites];
   hideOmniSuggestions();
   urlInput.value = "";
 
@@ -1025,6 +1175,11 @@ function openAllSuggested() {
       spawnTile(item.url, currentDefaultMode);
     }, index * 140);
   });
+}
+
+function openAllSuggested() {
+  if (activeSuggestions.length === 0) return;
+  openSitesForGoal(activeSuggestions, lastResolvedGoal || urlInput.value.trim());
 }
 
 if (openAllBtn) {
@@ -1040,33 +1195,47 @@ document.addEventListener("click", (e) => {
 });
 
 // ============================================================
-// BOTTOM PROACTIVE COPILOT DOCK (LOCAL MOCK STATE)
+// PAYMENT GATE ALERT (PAYMENT_DETECTED -> FOCUS_TAB)
 // ============================================================
 function updateCheckoutFlashPill() {
   if (!checkoutFlashBtn) return;
 
   let matchedTile = null;
-  for (const tile of tiles.values()) {
-    const ctxUrl = tileContexts.get(tile.id)?.url || tile.url || "";
-    if (CHECKOUT_PATTERN.test(ctxUrl) || CHECKOUT_PATTERN.test(tile.url || "")) {
-      matchedTile = tile;
+  let matchedUrl = "";
+
+  for (const [tId, payUrl] of paymentDetectedTiles.entries()) {
+    const t = tiles.get(tId);
+    if (t) {
+      matchedTile = t;
+      matchedUrl = payUrl || t.url || "";
       break;
     }
   }
 
+  if (!matchedTile) {
+    for (const tile of tiles.values()) {
+      const ctxUrl = tileContexts.get(tile.id)?.url || tile.url || "";
+      if (CHECKOUT_PATTERN.test(ctxUrl) || CHECKOUT_PATTERN.test(tile.url || "")) {
+        matchedTile = tile;
+        matchedUrl = ctxUrl || tile.url || "";
+        break;
+      }
+    }
+  }
+
   if (matchedTile) {
+    const domain = matchedTile.getDomain(matchedUrl || matchedTile.url);
     if (activeCheckoutTileId !== matchedTile.id) {
-      logActivity("ALERT", `Checkout URL detected on ${matchedTile.getDomain(matchedTile.url)} — ready for native jump`);
+      logActivity("ALERT", `Payment page detected on ${domain} — ready for Official Tab jump`);
     }
     activeCheckoutTileId = matchedTile.id;
-    checkoutFlashBtn.innerHTML = `${ICONS.lock}<span>Pay on Official Tab • ${escapeHtml(
-      matchedTile.getDomain(matchedTile.url)
-    )}</span>`;
+    checkoutFlashBtn.innerHTML = `<span>🔒 Pay on Official Tab • ${escapeHtml(domain)}</span>`;
     checkoutFlashBtn.classList.remove("hidden");
   } else {
     activeCheckoutTileId = null;
     checkoutFlashBtn.classList.add("hidden");
   }
+  syncCopilotDockVisibility();
 }
 
 if (checkoutFlashBtn) {
@@ -1105,10 +1274,10 @@ function renderActivityFeed() {
     const verbClass = entry.verb === "FILLED" ? "filled" : entry.verb === "ALERT" ? "alert" : "read";
     item.innerHTML = `
       <div class="activity-item-top">
-        <span class="activity-verb ${verbClass}">${entry.verb}</span>
-        <span class="activity-time">${entry.time}</span>
+        <span class="activity-verb ${verbClass}">${escapeHtml(entry.verb)}</span>
+        <span class="activity-time">${escapeHtml(entry.time)}</span>
       </div>
-      <div class="activity-detail">${entry.detail}</div>
+      <div class="activity-detail">${escapeHtml(entry.detail)}</div>
     `;
     activityFeed.appendChild(item);
   }
@@ -1146,83 +1315,83 @@ if (clearActivityBtn) {
 }
 
 // ============================================================
-// SEARCH-TO-UPLOAD FROSTED GLASS MODAL (LOCAL MOCK DATA)
+// SAFE-FOLDER SEARCH MODAL (/docs/search + UPLOAD_FILE)
 // ============================================================
 const MOCK_LOCAL_FILES = [
   {
     name: "scan_04.pdf",
+    path: "",
     size: "420 KB",
-    location: "Downloads/Academic",
+    location: "MirrorCanvas-Vault",
     content:
       "SSN College of Engineering — Verified Sem 6 grades transcript. Student: Aarav Sharma (Reg: 3122255002067). Semester VI CGPA: 9.14, Algorithms: A+, Computer Networks: A+, Operating Systems: A.",
     preview: "Name: Aarav Sharma • Reg: 3122255002067 • Sem 6 CGPA: 9.14 • Dept: CSE",
     fields: [
-      { keys: ["name", "fullname", "student", "applicant"], value: "Aarav Sharma" },
-      { keys: ["reg", "roll", "id", "usn"], value: "3122255002067" },
-      { keys: ["cgpa", "gpa", "grade", "score", "marks"], value: "9.14" },
-      { keys: ["dept", "department", "branch", "course"], value: "Computer Science & Engineering" }
+      { key: "name", keys: ["name", "fullname", "student", "applicant"], value: "Aarav Sharma" },
+      { key: "usn", keys: ["reg", "roll", "id", "usn"], value: "3122255002067" },
+      { key: "cgpa", keys: ["cgpa", "gpa", "grade", "score", "marks"], value: "9.14" },
+      { key: "branch", keys: ["dept", "department", "branch", "course"], value: "Computer Science & Engineering" }
     ]
   },
   {
     name: "id_proof.pdf",
+    path: "",
     size: "285 KB",
-    location: "Documents/Identity",
+    location: "MirrorCanvas-Vault",
     content:
       "Official Student & Identity Card. Full Name: Aarav Sharma, DOB: 14-08-2003, ID Number: ID-2026-4821, Phone: +91 98400 12345, Email: aarav.sharma@ssn.edu.in, City: Chennai.",
     preview: "Name: Aarav Sharma • Phone: +91 98400 12345 • ID: ID-2026-4821 • Email: aarav.sharma@ssn.edu.in",
     fields: [
-      { keys: ["name", "fullname", "full_name", "applicant", "passenger"], value: "Aarav Sharma" },
-      { keys: ["email", "mail"], value: "aarav.sharma@ssn.edu.in" },
-      { keys: ["phone", "mobile", "tel", "contact"], value: "+91 98400 12345" },
-      { keys: ["id", "passport", "aadhaar", "pan", "reg", "roll", "address", "city"], value: "ID-2026-4821" }
+      { key: "name", keys: ["name", "fullname", "full_name", "applicant", "passenger"], value: "Aarav Sharma" },
+      { key: "email", keys: ["email", "mail"], value: "aarav.sharma@ssn.edu.in" },
+      { key: "phone", keys: ["phone", "mobile", "tel", "contact"], value: "+91 98400 12345" },
+      { key: "usn", keys: ["id", "passport", "reg", "roll", "city"], value: "ID-2026-4821" }
     ]
   },
   {
     name: "train_ticket_mysore.pdf",
+    path: "",
     size: "190 KB",
-    location: "Downloads/Travel",
+    location: "MirrorCanvas-Vault",
     content:
       "IRCTC Electronic Reservation Slip. PNR: 4521893012, Shatabdi Express (12007), Arrival 16:15 Mysore Junction, Coach B2, Berth 41, Passenger: Aarav Sharma.",
     preview: "Passenger: Aarav Sharma • PNR: 4521893012 • Arrival: 16:15 Mysore • Coach B2/41",
     fields: [
-      { keys: ["name", "passenger"], value: "Aarav Sharma" },
-      { keys: ["pnr", "booking", "reference"], value: "4521893012" },
-      { keys: ["city", "destination", "station"], value: "Mysore Junction" },
-      { keys: ["arrival", "time"], value: "16:15" }
+      { key: "name", keys: ["name", "passenger"], value: "Aarav Sharma" },
+      { key: "usn", keys: ["pnr", "booking", "reference"], value: "4521893012" },
+      { key: "city", keys: ["city", "destination", "station"], value: "Mysore Junction" }
     ]
   },
   {
     name: "resume_2026.pdf",
+    path: "",
     size: "310 KB",
-    location: "Documents/Career",
+    location: "MirrorCanvas-Vault",
     content:
       "Aarav Sharma — Software Engineer Intern. Skills: React, TypeScript, Chrome Extensions MV3, CDP Tele-Operation, Python. GitHub: github.com/aaravsharma.",
     preview: "Name: Aarav Sharma • Skills: React, TypeScript, MV3 • Email: aarav.sharma@ssn.edu.in",
     fields: [
-      { keys: ["name", "fullname"], value: "Aarav Sharma" },
-      { keys: ["email", "mail"], value: "aarav.sharma@ssn.edu.in" },
-      { keys: ["github", "portfolio", "url", "website"], value: "https://github.com/aaravsharma" },
-      { keys: ["skills", "bio", "summary"], value: "React, TypeScript, Chrome Extensions MV3" }
+      { key: "name", keys: ["name", "fullname"], value: "Aarav Sharma" },
+      { key: "email", keys: ["email", "mail"], value: "aarav.sharma@ssn.edu.in" }
     ]
   },
   {
     name: "macbook_quote.pdf",
+    path: "",
     size: "155 KB",
-    location: "Downloads/Invoices",
+    location: "MirrorCanvas-Vault",
     content:
       "Apple Education Store Price Quote: MacBook Air M3 13-inch, 16GB Unified Memory, 512GB SSD, Education Price ₹1,04,900 with instant bank cashback.",
     preview: "Model: MacBook Air M3 • RAM: 16GB • Quote: ₹1,04,900 • Student Verified",
     fields: [
-      { keys: ["product", "model", "item", "search", "q", "k"], value: "MacBook Air M3 16GB" },
-      { keys: ["name", "buyer"], value: "Aarav Sharma" },
-      { keys: ["email", "mail"], value: "aarav.sharma@ssn.edu.in" },
-      { keys: ["coupon", "code", "promo"], value: "EDU-APPLE-2026" }
+      { key: "name", keys: ["name", "buyer"], value: "Aarav Sharma" },
+      { key: "email", keys: ["email", "mail"], value: "aarav.sharma@ssn.edu.in" }
     ]
   }
 ];
 
 function escapeHtml(str) {
-  return String(str)
+  return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -1230,56 +1399,159 @@ function escapeHtml(str) {
 }
 
 function buildSnippetHtml(content, query) {
+  const safeContent = String(content || "");
   const q = (query || "").trim();
   if (!q) {
-    return escapeHtml(content.slice(0, 125)) + (content.length > 125 ? "…" : "");
+    return escapeHtml(safeContent.slice(0, 125)) + (safeContent.length > 125 ? "…" : "");
   }
-  const lower = content.toLowerCase();
+  const lower = safeContent.toLowerCase();
   const idx = lower.indexOf(q.toLowerCase());
   if (idx === -1) {
-    return escapeHtml(content.slice(0, 125)) + (content.length > 125 ? "…" : "");
+    return escapeHtml(safeContent.slice(0, 125)) + (safeContent.length > 125 ? "…" : "");
   }
   const start = Math.max(0, idx - 32);
-  const end = Math.min(content.length, idx + q.length + 58);
-  const before = (start > 0 ? "…" : "") + escapeHtml(content.slice(start, idx));
-  const match = `<mark>${escapeHtml(content.slice(idx, idx + q.length))}</mark>`;
-  const after = escapeHtml(content.slice(idx + q.length, end)) + (end < content.length ? "…" : "");
+  const end = Math.min(safeContent.length, idx + q.length + 58);
+  const before = (start > 0 ? "…" : "") + escapeHtml(safeContent.slice(start, idx));
+  const match = `<mark>${escapeHtml(safeContent.slice(idx, idx + q.length))}</mark>`;
+  const after = escapeHtml(safeContent.slice(idx + q.length, end)) + (end < safeContent.length ? "…" : "");
   return before + match + after;
 }
 
-function selectLocalDocument(fileObj) {
-  selectedLocalFile = fileObj;
+function formatFilePreview(fileObj) {
+  if (fileObj.preview) return fileObj.preview;
+  if (Array.isArray(fileObj.fields) && fileObj.fields.length > 0) {
+    return fileObj.fields
+      .slice(0, 4)
+      .map((f) => `${f.key || "field"}: ${f.value}`)
+      .join(" • ");
+  }
+  return String(fileObj.snippet || fileObj.content || fileObj.name || "").slice(0, 96);
+}
+
+function closeFileModal() {
+  if (fileSearchModal) fileSearchModal.classList.add("hidden");
+  pendingFileChooser = null;
+  if (fileSearchSubtitle) {
+    fileSearchSubtitle.textContent =
+      'Search local Vault files by content (e.g. "marksheet", "id_proof") to attach or upload.';
+  }
+}
+
+async function selectLocalDocument(fileObj) {
+  const chooser = pendingFileChooser;
+  pendingFileChooser = null;
+  selectedLocalFile = {
+    ...fileObj,
+    preview: formatFilePreview(fileObj)
+  };
+
   if (attachedFileChip) {
     attachedFileChip.innerHTML = `${ICONS.fileText}<span>${escapeHtml(fileObj.name)}</span>${ICONS.x}`;
     attachedFileChip.classList.remove("hidden");
   }
-  if (fileSearchModal) {
-    fileSearchModal.classList.add("hidden");
+  closeFileModal();
+
+  // Opt file into SafeFolderStore if it has a real filesystem path
+  if (fileObj.path) {
+    fetch(`${HELPER_BASE_URL}/docs/pick`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: fileObj.path })
+    }).catch(() => {});
   }
-  logActivity("READ", `Selected ${fileObj.name} (${fileObj.preview})`);
+
+  // If opened from FILE_CHOOSER_OPENED intercept, upload directly via CDP DOM.setFileInputFiles
+  if (chooser && chooser.tileId) {
+    if (fileObj.path) {
+      port.postMessage({
+        type: "UPLOAD_FILE",
+        tileId: chooser.tileId,
+        backendNodeId: chooser.backendNodeId,
+        files: [fileObj.path]
+      });
+      const tile = tiles.get(chooser.tileId);
+      const domain = tile ? tile.getDomain(tile.url) : chooser.tileId;
+      logActivity("FILLED", `Uploading ${fileObj.name} to ${domain} via Safe-Folder intercept`);
+      setHudBadge("green", "UPLOADING FILE");
+      hudMessage.textContent = `Sending ${fileObj.name} into ${domain} file input...`;
+      syncCopilotDockVisibility();
+      return;
+    } else {
+      logActivity(
+        "ALERT",
+        `Selected ${fileObj.name} (sample preview). Start local-helper with Vault files to upload real disk paths.`
+      );
+    }
+  }
+
+  logActivity("READ", `Selected ${fileObj.name} (${selectedLocalFile.preview})`);
   setHudBadge("green", "DOC ATTACHED");
   hudMessage.textContent = `Attached ${fileObj.name} locally for Approve-only form fill.`;
+
+  if (tiles.size > 0) {
+    port.postMessage({ type: "EXTRACT_ALL_TILES" });
+  }
   evaluateProactiveCopilot();
 }
 
-function renderFileSearchResults(query = "") {
+let docSearchSeq = 0;
+
+async function renderFileSearchResults(query = "") {
   if (!fileSearchResults) return;
-  const q = query.trim().toLowerCase();
-  const terms = q.split(/\s+/).filter(Boolean);
+  const seq = ++docSearchSeq;
+  const trimmed = query.trim();
 
-  const matches = MOCK_LOCAL_FILES.filter((f) => {
-    if (terms.length === 0) return true;
-    const haystack = `${f.name} ${f.location} ${f.content}`.toLowerCase();
-    return terms.every((t) => haystack.includes(t));
-  });
+  let helperFiles = null;
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2500);
+    const resp = await fetch(`${HELPER_BASE_URL}/docs/search?q=${encodeURIComponent(trimmed)}`, {
+      signal: controller.signal
+    });
+    clearTimeout(timeout);
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && Array.isArray(data.files)) {
+        helperFiles = data.files.map((f) => ({
+          name: f.name,
+          path: f.path || "",
+          size: Array.isArray(f.fields) ? `${f.fields.length} facts` : "Vault",
+          location: f.path ? "Safe Folder" : "Vault",
+          content: f.snippet || "",
+          snippet: f.snippet || "",
+          preview: formatFilePreview(f),
+          fields: Array.isArray(f.fields) ? f.fields : []
+        }));
+      }
+    }
+  } catch (_) {}
 
-  if (matches.length === 0) {
-    fileSearchResults.innerHTML = `<div class="activity-empty">No local files matched "<b>${escapeHtml(
+  if (seq !== docSearchSeq) return;
+
+  let matches = helperFiles;
+  if (!matches || matches.length === 0) {
+    const q = trimmed.toLowerCase();
+    const terms = q.split(/\s+/).filter(Boolean);
+    const mockMatches = MOCK_LOCAL_FILES.filter((f) => {
+      if (terms.length === 0) return true;
+      const haystack = `${f.name} ${f.location} ${f.content}`.toLowerCase();
+      return terms.every((t) => haystack.includes(t));
+    });
+    if (!matches) {
+      matches = mockMatches;
+    } else if (matches.length === 0 && mockMatches.length > 0 && !trimmed) {
+      matches = mockMatches;
+    }
+  }
+
+  if (!matches || matches.length === 0) {
+    fileSearchResults.innerHTML = `<div class="activity-empty">No Safe-Folder files matched "<b>${escapeHtml(
       query
-    )}</b>". Try "sem 6 grades", "id_proof", or "MacBook".</div>`;
+    )}</b>". Try "marksheet", "sem 6 grades", or "id_proof".</div>`;
     return;
   }
 
+  const actionText = pendingFileChooser ? "Upload" : "Select";
   fileSearchResults.innerHTML = "";
   for (const fileObj of matches) {
     const card = document.createElement("div");
@@ -1288,11 +1560,13 @@ function renderFileSearchResults(query = "") {
       <div class="file-result-info">
         <div class="file-result-top">
           <span class="file-result-name">${ICONS.fileText}<span>${escapeHtml(fileObj.name)}</span></span>
-          <span class="file-result-meta">${escapeHtml(fileObj.size)} • ${escapeHtml(fileObj.location)}</span>
+          <span class="file-result-meta">${escapeHtml(fileObj.size || "Vault")} • ${escapeHtml(
+      fileObj.location || "Safe Folder"
+    )}</span>
         </div>
-        <div class="file-result-snippet">${buildSnippetHtml(fileObj.content, query)}</div>
+        <div class="file-result-snippet">${buildSnippetHtml(fileObj.snippet || fileObj.content || "", query)}</div>
       </div>
-      <button type="button" class="file-select-btn">Select</button>
+      <button type="button" class="file-select-btn">${actionText}</button>
     `;
     card.querySelector(".file-select-btn").onclick = () => selectLocalDocument(fileObj);
     fileSearchResults.appendChild(card);
@@ -1301,6 +1575,11 @@ function renderFileSearchResults(query = "") {
 
 function openFileSearchModal() {
   if (!fileSearchModal) return;
+  if (pendingFileChooser && fileSearchSubtitle) {
+    const t = tiles.get(pendingFileChooser.tileId);
+    const domain = t ? t.getDomain(t.url) : "active tile";
+    fileSearchSubtitle.textContent = `File upload requested by ${domain} — pick a Safe-Folder file to inject directly.`;
+  }
   fileSearchModal.classList.remove("hidden");
   renderFileSearchResults(fileSearchInput ? fileSearchInput.value : "");
   if (fileSearchInput) {
@@ -1309,7 +1588,10 @@ function openFileSearchModal() {
 }
 
 if (openFileSearchBtn) {
-  openFileSearchBtn.onclick = openFileSearchModal;
+  openFileSearchBtn.onclick = () => {
+    pendingFileChooser = null;
+    openFileSearchModal();
+  };
 }
 if (attachedFileChip) {
   attachedFileChip.onclick = () => {
@@ -1319,11 +1601,11 @@ if (attachedFileChip) {
   };
 }
 if (closeFileSearchBtn && fileSearchModal) {
-  closeFileSearchBtn.onclick = () => fileSearchModal.classList.add("hidden");
+  closeFileSearchBtn.onclick = closeFileModal;
 }
 if (fileSearchModal) {
   fileSearchModal.addEventListener("click", (e) => {
-    if (e.target === fileSearchModal) fileSearchModal.classList.add("hidden");
+    if (e.target === fileSearchModal) closeFileModal();
   });
 }
 if (fileSearchInput) {
@@ -1347,21 +1629,180 @@ if (deviceFileInput) {
     if (!file) return;
     selectLocalDocument({
       name: file.name,
+      path: file.path || "",
       size: `${Math.max(1, Math.round(file.size / 1024))} KB`,
       location: "Local Device",
       content: `Attached local file ${file.name}`,
-      preview: "Name: Aarav Sharma • Email: aarav.sharma@ssn.edu.in • Phone: +91 98400 12345",
-      fields: [
-        { keys: ["name", "fullname"], value: "Aarav Sharma" },
-        { keys: ["email", "mail"], value: "aarav.sharma@ssn.edu.in" },
-        { keys: ["phone", "mobile"], value: "+91 98400 12345" }
-      ]
+      preview: `Local file: ${file.name}`,
+      fields: []
     });
     deviceFileInput.value = "";
   });
 }
 
-function getMockCopilotBanners() {
+// ============================================================
+// CROSS-TAB AI COPILOT (TILES_SNAPSHOT -> POST /analyze)
+// ============================================================
+let analyzeSeq = 0;
+
+async function analyzeTilesSnapshot(snapshotTiles) {
+  if (!Array.isArray(snapshotTiles) || snapshotTiles.length === 0) return;
+  const seq = ++analyzeSeq;
+
+  try {
+    const resp = await fetch(`${HELPER_BASE_URL}/analyze`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        goal: currentGoal,
+        tiles: snapshotTiles,
+        approvedDocsOnly: true
+      })
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const res = await resp.json();
+    if (seq !== analyzeSeq) return;
+
+    latestAnalysis = res;
+
+    if (res.activityLogEntry && res.activityLogEntry.details) {
+      const verb =
+        res.type === "conflict" ? "ALERT" : res.type === "autofill" ? "READ" : "READ";
+      logActivity(
+        verb,
+        `[${res.activityLogEntry.engine || "copilot"}] ${res.activityLogEntry.details}`
+      );
+    }
+
+    if (res.summary || res.message) {
+      if (res.type === "conflict") {
+        setHudBadge("red", "CONFLICT DETECTED");
+      } else if (res.type === "autofill") {
+        setHudBadge("green", "AUTOFILL READY");
+      } else if (res.type === "assisted_action") {
+        setHudBadge("yellow", "ASSISTED ACTION");
+      } else if (res.type === "compare") {
+        setHudBadge("yellow", "CROSS-TAB COMPARE");
+      }
+      hudMessage.textContent = res.message || res.summary;
+    }
+
+    evaluateProactiveCopilot();
+
+    // Proactive ElevenLabs voice alert for actionable cross-tab insights
+    if (
+      voiceEnabled &&
+      res.type &&
+      res.type !== "none" &&
+      res.message &&
+      res.message !== lastSpokenMessage
+    ) {
+      lastSpokenMessage = res.message;
+      port.postMessage({ type: "SPEAK", text: res.message });
+    }
+  } catch (_) {
+    // Graceful offline fallback if local-helper (127.0.0.1:4310) is not running
+    if (seq !== analyzeSeq) return;
+    evaluateProactiveCopilot();
+  }
+}
+
+function buildBannerFromAnalysis(res) {
+  if (!res || !res.message || res.type === "none") return null;
+
+  const idSeed = `${res.type}:${res.message}:${res.payload?.tileId || ""}`;
+  if (dismissedBanners.has(idSeed) || approvedBanners.has(idSeed)) return null;
+
+  const sources = Array.isArray(res.activityLogEntry?.sources) && res.activityLogEntry.sources.length > 0
+    ? res.activityLogEntry.sources.join(", ")
+    : res.type.toUpperCase();
+
+  let icon = ICONS.sparkles;
+  let severity = "info";
+  if (res.type === "conflict") {
+    icon = ICONS.alertTriangle;
+    severity = "warn";
+  } else if (res.type === "autofill") {
+    icon = ICONS.fileText;
+  } else if (res.type === "compare") {
+    icon = ICONS.shoppingBag;
+  }
+
+  let preview = res.summary || "Approve-only · Never auto-submits";
+  if (res.type === "autofill" && Array.isArray(res.payload?.fields) && res.payload.fields.length > 0) {
+    preview = res.payload.fields
+      .map((f) => `${f.label || f.key || f.id}: ${f.value}`)
+      .join(" • ");
+  }
+
+  const hasApproveAction = Boolean(
+    res.actionLabel ||
+      res.type === "autofill" ||
+      res.type === "assisted_action" ||
+      res.payload?.url ||
+      res.payload?.bestTileId ||
+      res.payload?.arrivalTileId
+  );
+
+  return {
+    id: idSeed,
+    severity,
+    sourceTag: `${icon}<span>${escapeHtml(sources)}</span>`,
+    title: res.message,
+    preview,
+    hasApproveAction,
+    approveLabel: res.actionLabel || "Approve",
+    onApprove: () => {
+      if (res.type === "autofill" && res.payload) {
+        port.postMessage({
+          type: "APPLY_FILL",
+          tileId: res.payload.tileId,
+          fields: res.payload.fields
+        });
+        logActivity(
+          "FILLED",
+          `Approved ${Array.isArray(res.payload.fields) ? res.payload.fields.length : 0} field(s) on ${
+            res.payload.tileId
+          }`
+        );
+        setHudBadge("green", "AUTOFILL APPROVED");
+        hudMessage.textContent = "Injecting approved fields (never auto-submits)...";
+      } else if (res.type === "assisted_action" && res.payload) {
+        port.postMessage({
+          type: "ASSISTED_ACTION",
+          ...res.payload
+        });
+        logActivity("FILLED", `Approved assisted action on ${res.payload.tileId || "tile"}`);
+        setHudBadge("green", "ACTION APPROVED");
+        hudMessage.textContent = "Executing user-approved assisted action...";
+      } else if (res.type === "compare" && res.payload) {
+        if (res.payload.url) {
+          spawnTile(res.payload.url, currentDefaultMode);
+        } else if (res.payload.bestTileId && tiles.has(res.payload.bestTileId)) {
+          setFocusedTile(res.payload.bestTileId);
+          tiles.get(res.payload.bestTileId)?.card.scrollIntoView({
+            behavior: "smooth",
+            block: "nearest",
+            inline: "center"
+          });
+        }
+      } else if (res.type === "conflict" && res.payload) {
+        if (res.payload.url) {
+          spawnTile(res.payload.url, currentDefaultMode);
+        } else if (res.payload.arrivalTileId && tiles.has(res.payload.arrivalTileId)) {
+          setFocusedTile(res.payload.arrivalTileId);
+          tiles.get(res.payload.arrivalTileId)?.card.scrollIntoView({
+            behavior: "smooth",
+            block: "nearest",
+            inline: "center"
+          });
+        }
+      }
+    }
+  };
+}
+
+function getFallbackCopilotBanners() {
   if (tiles.size === 0) return [];
 
   const tileEntries = Array.from(tiles.values()).map((t) => {
@@ -1371,80 +1812,51 @@ function getMockCopilotBanners() {
       url: ctx.url || t.url || "",
       title: ctx.title || t.getDomain(t.url || ""),
       text: ctx.text || "",
-      formFields: Array.isArray(ctx.formFields) ? ctx.formFields : []
+      inputs: Array.isArray(ctx.inputs) ? ctx.inputs : []
     };
   });
 
-  const joined = tileEntries.map((t) => `${t.url} ${t.title} ${t.text}`).join(" ").toLowerCase();
-  const focusedTile = tileEntries.find((t) => t.tileId === focusedTileId) || tileEntries[0];
   const banners = [];
+  const doc = selectedLocalFile;
 
-  // 1. Travel schedule conflict detection
-  const hasTransit = /irctc|redbus|flight|train|makemytrip|goibibo/i.test(joined);
-  const hasStay = /agoda|booking|hotel|airbnb|oyorooms|stay/i.test(joined);
-  if ((hasTransit && hasStay) || /check-?in|arrival|train.*hotel|hotel.*train/i.test(joined)) {
-    banners.push({
-      id: "conflict-checkin-arrival",
-      severity: "warn",
-      sourceTag: `${ICONS.alertTriangle}<span>Cross-Tab Schedule Check</span>`,
-      title: "Arrival clashes with check-in",
-      preview: "Train arrives 16:15 vs Hotel check-in closes 14:00 • Earlier option saves ₹365",
-      approveLabel: "Approve Switch",
-      onApprove: () => {
-        spawnTile("https://www.irctc.co.in/nget/train-search", "desktop");
-        setHudBadge("green", "CONFLICT RESOLVED");
-        hudMessage.textContent = "Opened earlier transit schedule side-by-side (Approve-only).";
-      }
-    });
-  }
-
-  // 2. Document-to-Web Autofill suggestion (uses attached file or default id_proof.pdf)
-  const formCandidate =
-    tileEntries.find((t) => t.formFields.length > 0) ||
-    tileEntries.find((t) =>
-      /form|apply|register|login|signin|account|checkout|booking|amazon|flipkart|irctc|agoda|scholarships|digilocker/i.test(
-        `${t.url} ${t.title}`
-      )
-    ) ||
-    focusedTile;
-
-  if (formCandidate) {
-    const doc = selectedLocalFile || MOCK_LOCAL_FILES[1]; // id_proof.pdf default
-    const fieldCount = doc.fields.length;
-
-    banners.push({
-      id: `autofill-${doc.name}-${formCandidate.tileId}`,
-      severity: "info",
-      sourceTag: `${ICONS.fileText}<span>${escapeHtml(doc.name)}</span>`,
-      title: `Fill ${fieldCount} fields from ${doc.name}?`,
-      preview: doc.preview,
-      approveLabel: "Approve Fill",
-      onApprove: () => {
-        port.postMessage({
-          type: "FILL_FIELDS",
-          tileId: formCandidate.tileId,
-          fields: doc.fields
+  // Offline local-doc autofill mapping onto tagged data-mc-id inputs
+  if (doc && Array.isArray(doc.fields) && doc.fields.length > 0) {
+    for (const t of tileEntries) {
+      if (t.inputs.length === 0) continue;
+      const matched = [];
+      for (const inp of t.inputs) {
+        if (!inp.id || (inp.value && String(inp.value).trim())) continue;
+        const hay = `${inp.label || ""} ${inp.name || ""} ${inp.type || ""}`.toLowerCase();
+        const fact = doc.fields.find((f) => {
+          const candidates = Array.isArray(f.keys) ? f.keys : f.key ? [f.key] : [];
+          return candidates.some((k) => hay.includes(String(k).toLowerCase()));
         });
-        logActivity("FILLED", `Approved ${fieldCount} fields from ${doc.name} → ${formCandidate.title}`);
-        setHudBadge("green", "AUTOFILL APPROVED");
-        hudMessage.textContent = `Filled approved fields from ${doc.name} (never auto-submits).`;
+        if (fact) {
+          matched.push({ id: inp.id, label: inp.label || inp.name || inp.id, value: fact.value, source: doc.name });
+        }
       }
-    });
-  }
-
-  // 3. Multi-store comparison insight (e.g., MacBook Air M3)
-  if (tileEntries.length >= 2 && /macbook|amazon|flipkart|apple/i.test(joined) && !(hasTransit && hasStay)) {
-    banners.push({
-      id: "compare-edu-pricing",
-      severity: "info",
-      sourceTag: `${ICONS.shoppingBag}<span>Cross-Tab Price Guard</span>`,
-      title: "Compare Apple Education Store & bank cashback side-by-side?",
-      preview: "Student pricing + instant bank discount check • Verify cart total before checkout",
-      approveLabel: "Approve Open",
-      onApprove: () => {
-        spawnTile("https://www.apple.com/in-edu/store", "desktop");
+      if (matched.length > 0) {
+        const bannerId = `offline-autofill-${doc.name}-${t.tileId}`;
+        banners.push({
+          id: bannerId,
+          severity: "info",
+          sourceTag: `${ICONS.fileText}<span>${escapeHtml(doc.name)}</span>`,
+          title: `Fill ${matched.length} field${matched.length > 1 ? "s" : ""} from ${doc.name}?`,
+          preview: matched.map((m) => `${m.label}: ${m.value}`).join(" • "),
+          hasApproveAction: true,
+          approveLabel: `Fill ${matched.length} Field${matched.length > 1 ? "s" : ""}`,
+          onApprove: () => {
+            port.postMessage({
+              type: "APPLY_FILL",
+              tileId: t.tileId,
+              fields: matched
+            });
+            logActivity("FILLED", `Approved ${matched.length} field(s) from ${doc.name} → ${t.title}`);
+          }
+        });
+        break;
       }
-    });
+    }
   }
 
   return banners.filter((b) => !dismissedBanners.has(b.id) && !approvedBanners.has(b.id));
@@ -1454,12 +1866,25 @@ function evaluateProactiveCopilot() {
   updateCheckoutFlashPill();
   if (!copilotBanners) return;
 
-  const banners = getMockCopilotBanners();
+  const banners = [];
+  const primaryBanner = buildBannerFromAnalysis(latestAnalysis);
+  if (primaryBanner) {
+    banners.push(primaryBanner);
+  } else {
+    banners.push(...getFallbackCopilotBanners());
+  }
+
   copilotBanners.innerHTML = "";
 
   for (const banner of banners) {
     const el = document.createElement("div");
     el.className = `copilot-banner${banner.severity === "warn" ? " warn" : ""}`;
+    const approveBtnHtml = banner.hasApproveAction
+      ? `<button type="button" class="banner-approve-btn">${ICONS.check}<span>${escapeHtml(
+          banner.approveLabel || "Approve"
+        )}</span></button>`
+      : "";
+
     el.innerHTML = `
       <div class="banner-main">
         <div class="banner-head">
@@ -1469,16 +1894,19 @@ function evaluateProactiveCopilot() {
         <div class="banner-preview" title="${escapeHtml(banner.preview)}">${escapeHtml(banner.preview)}</div>
       </div>
       <div class="banner-actions">
-        <button type="button" class="banner-approve-btn">${ICONS.check}<span>${escapeHtml(banner.approveLabel || "Approve")}</span></button>
+        ${approveBtnHtml}
         <button type="button" class="banner-dismiss-btn">${ICONS.x}<span>Dismiss</span></button>
       </div>
     `;
 
-    el.querySelector(".banner-approve-btn").onclick = () => {
-      approvedBanners.add(banner.id);
-      banner.onApprove();
-      evaluateProactiveCopilot();
-    };
+    const approveBtn = el.querySelector(".banner-approve-btn");
+    if (approveBtn) {
+      approveBtn.onclick = () => {
+        approvedBanners.add(banner.id);
+        banner.onApprove();
+        evaluateProactiveCopilot();
+      };
+    }
     el.querySelector(".banner-dismiss-btn").onclick = () => {
       dismissedBanners.add(banner.id);
       evaluateProactiveCopilot();
@@ -1505,85 +1933,158 @@ if (viewportStage) {
 }
 
 // Port Message Listener
-port.onMessage.addListener((msg) => {
-  if (msg.type === "FRAME") {
-    const tile = tiles.get(msg.tileId);
+port.onMessage.addListener((m) => {
+  if (m.type === "FRAME") {
+    const tile = tiles.get(m.tileId);
     if (tile) {
-      tile.renderFrame(msg.data, msg.metadata);
+      tile.renderFrame(m.data, m.metadata);
     }
   }
 
-  if (msg.type === "TILE_READY") {
-    const tile = tiles.get(msg.tileId);
+  if (m.type === "TILE_READY") {
+    let tile = tiles.get(m.tileId);
+    if (!tile && tiles.size < MAX_TILES) {
+      tile = new TileInstance(m.tileId, m.url || "about:blank", m.mode || currentDefaultMode);
+      tiles.set(m.tileId, tile);
+      tilesContainer.appendChild(tile.card);
+      refreshTileIndices();
+      updateUIState();
+      setFocusedTile(m.tileId);
+      layoutEqualWidths(true);
+    }
     if (tile) {
-      tile.tabId = msg.tabId;
-      tile.url = msg.url || tile.url;
+      tile.tabId = m.tabId;
+      tile.url = m.url || tile.url;
       tile.titleEl.textContent = tile.getDomain(tile.url);
+      tile.titleEl.title = tile.url;
       tile.loader.style.display = "none";
       renderTileRail();
-      if (focusedTileId === msg.tileId) {
+      if (focusedTileId === m.tileId) {
         tile.canvas.focus({ preventScroll: true });
       }
-      port.postMessage({ type: "EXTRACT_CONTEXT", tileId: msg.tileId });
       evaluateProactiveCopilot();
     }
   }
 
-  if (msg.type === "TILE_NAVIGATED") {
-    const tile = tiles.get(msg.tileId);
-    if (tile) {
-      if (msg.url) {
-        tile.url = msg.url;
-        tile.titleEl.textContent = tile.getDomain(msg.url);
-        tile.titleEl.title = msg.url;
+  if (m.type === "TILES_SNAPSHOT" && Array.isArray(m.tiles)) {
+    for (const snap of m.tiles) {
+      tileContexts.set(snap.tileId, {
+        url: snap.url || "",
+        title: snap.title || "",
+        text: snap.text || "",
+        inputs: Array.isArray(snap.inputs) ? snap.inputs : [],
+        actions: Array.isArray(snap.actions) ? snap.actions : []
+      });
+      const tile = tiles.get(snap.tileId);
+      if (tile && snap.url) {
+        tile.url = snap.url;
+        tile.titleEl.textContent = tile.getDomain(snap.url);
+        tile.titleEl.title = snap.url;
       }
-      renderTileRail();
-      updateCheckoutFlashPill();
-      if (msg.status === "complete") {
-        port.postMessage({ type: "EXTRACT_CONTEXT", tileId: msg.tileId });
-      }
-      evaluateProactiveCopilot();
     }
+    renderTileRail();
+    const totalInputs = m.tiles.reduce((acc, s) => acc + (Array.isArray(s.inputs) ? s.inputs.length : 0), 0);
+    logActivity(
+      "READ",
+      `Snapshot across ${m.tiles.length} tile${m.tiles.length === 1 ? "" : "s"} (${totalInputs} safe input${
+        totalInputs === 1 ? "" : "s"
+      } tagged)`
+    );
+    analyzeTilesSnapshot(m.tiles);
   }
 
-  if (msg.type === "CONTEXT_SNAPSHOT") {
-    tileContexts.set(msg.tileId, {
-      url: msg.url,
-      title: msg.title,
-      text: msg.text,
-      formFields: msg.formFields || []
-    });
-    const tile = tiles.get(msg.tileId);
-    const domain = tile ? tile.getDomain(msg.url || tile.url) : "tab";
-    const fieldCount = (msg.formFields || []).length;
-    logActivity("READ", `Scanned ${domain} (${fieldCount} input${fieldCount === 1 ? "" : "s"} detected)`);
-    evaluateProactiveCopilot();
+  if (m.type === "FILE_CHOOSER_OPENED") {
+    pendingFileChooser = {
+      tileId: m.tileId,
+      backendNodeId: m.backendNodeId,
+      mode: m.mode
+    };
+    const tile = tiles.get(m.tileId);
+    const domain = tile ? tile.getDomain(tile.url) : m.tileId;
+    logActivity("ALERT", `File upload intercepted on ${domain} — opened Safe-Folder Search`);
+    openFileSearchModal();
   }
 
-  if (msg.type === "FILL_RESULT") {
-    const tile = tiles.get(msg.tileId);
+  if (m.type === "UPLOAD_RESULT") {
+    const tile = tiles.get(m.tileId);
+    const domain = tile ? tile.getDomain(tile.url) : "tile";
+    if (m.ok) {
+      logActivity("FILLED", `Uploaded Safe-Folder file into ${domain}`);
+      setHudBadge("green", "FILE UPLOADED");
+      hudMessage.textContent = `Uploaded selected file into ${domain} (never auto-submits).`;
+    } else {
+      logActivity("ALERT", `Could not attach file input on ${domain}`);
+      setHudBadge("red", "UPLOAD FAILED");
+      hudMessage.textContent = `File input was no longer open on ${domain}. Click upload again to retry.`;
+    }
+    syncCopilotDockVisibility();
+  }
+
+  if (m.type === "PAYMENT_DETECTED") {
+    paymentDetectedTiles.set(m.tileId, m.url || "");
+    activeCheckoutTileId = m.tileId;
+    const tile = tiles.get(m.tileId);
+    const domain = tile ? tile.getDomain(m.url || tile.url) : getDomainBadge(m.url || "");
+    if (checkoutFlashBtn) {
+      checkoutFlashBtn.innerHTML = `<span>🔒 Pay on Official Tab • ${escapeHtml(domain)}</span>`;
+      checkoutFlashBtn.classList.remove("hidden");
+    }
+    logActivity("ALERT", `Payment gate detected on ${domain} — flashing Official Tab button`);
+    setHudBadge("yellow", "PAYMENT GATE");
+    hudMessage.textContent = `Payment page detected on ${domain}. Click "🔒 Pay on Official Tab" to finish securely.`;
+    syncCopilotDockVisibility();
+  }
+
+  if (m.type === "FILL_RESULT") {
+    const tile = tiles.get(m.tileId);
     const domain = tile ? tile.getDomain(tile.url) : "tab";
-    if (msg.filledCount > 0) {
-      logActivity("FILLED", `Injected ${msg.filledCount} field${msg.filledCount === 1 ? "" : "s"} on ${domain}`);
+    const filledCount = Array.isArray(m.results)
+      ? m.results.filter((r) => r && r.ok).length
+      : Number(m.filledCount || 0);
+
+    if (filledCount > 0) {
+      logActivity("FILLED", `Injected ${filledCount} field${filledCount === 1 ? "" : "s"} on ${domain}`);
     }
     setHudBadge("green", "AUTOFILL COMPLETE");
     hudMessage.textContent =
-      msg.filledCount > 0
-        ? `Populated ${msg.filledCount} field${msg.filledCount === 1 ? "" : "s"} (awaiting your review).`
-        : "Approved fill; no matching open text inputs found on this view.";
+      filledCount > 0
+        ? `Populated ${filledCount} field${filledCount === 1 ? "" : "s"} on ${domain} (awaiting your review).`
+        : "Approved fill sent; no matching open inputs found on this view.";
+    syncCopilotDockVisibility();
   }
 
-  if (msg.type === "VIEWPORT_UPDATED") {
-    const tile = tiles.get(msg.tileId);
+  if (m.type === "ASSISTED_ACTION_RESULT") {
+    const tile = tiles.get(m.tileId);
+    const domain = tile ? tile.getDomain(tile.url) : "tab";
+    if (m.ok) {
+      logActivity("FILLED", `Completed user-approved assisted action on ${domain}`);
+      setHudBadge("green", "ACTION COMPLETE");
+      hudMessage.textContent = `Completed assisted action on ${domain}.`;
+    } else {
+      logActivity("ALERT", `Assisted action target not found on ${domain}`);
+      setHudBadge("yellow", "ACTION SKIPPED");
+      hudMessage.textContent = `Target element changed on ${domain}; review the tile directly.`;
+    }
+    syncCopilotDockVisibility();
+  }
+
+  if (m.type === "VOICE_STATE") {
+    voiceEnabled = Boolean(m.enabled);
+    renderVoiceToggleState();
+    logActivity("READ", voiceEnabled ? "ElevenLabs voice alerts enabled" : "ElevenLabs voice alerts muted");
+  }
+
+  if (m.type === "VIEWPORT_UPDATED") {
+    const tile = tiles.get(m.tileId);
     if (tile) {
       tile.loader.style.display = "none";
     }
   }
 
-  if (msg.type === "ERROR") {
-    const tile = tiles.get(msg.tileId);
+  if (m.type === "ERROR") {
+    const tile = tiles.get(m.tileId);
     if (tile) {
-      tile.loader.innerHTML = `<p style="color:#ef4444;">Error: ${msg.error}</p>`;
+      tile.loader.innerHTML = `<p style="color:#ef4444;">Error: ${escapeHtml(m.error)}</p>`;
     }
   }
 });
@@ -1599,7 +2100,7 @@ urlInput.addEventListener("focus", () => {
   }
 });
 
-spawnBtn.onclick = () => {
+spawnBtn.onclick = async () => {
   const val = urlInput.value.trim();
   if (!val) return;
 
@@ -1610,9 +2111,16 @@ spawnBtn.onclick = () => {
     return;
   }
 
-  renderOmniSuggestions(val);
-  if (activeSuggestions.length > 0) {
-    openAllSuggested();
+  currentGoal = val;
+  const helperSites = await fetchIntentSites(val);
+  if (helperSites && helperSites.length > 0) {
+    openSitesForGoal(helperSites, val);
+    return;
+  }
+
+  const fallback = getMockOmniPlan(val);
+  if (fallback.suggestions.length > 0) {
+    openSitesForGoal(fallback.suggestions, val);
   }
 };
 
@@ -1626,6 +2134,7 @@ urlInput.addEventListener("keydown", (e) => {
 // Workflows Demo Presets
 presetTech.onclick = () => {
   clearAllTiles();
+  currentGoal = "Tech news and GitHub trending";
   const stage = document.getElementById("viewportStage");
   if (stage) stage.scrollTo({ left: 0, top: 0, behavior: "instant" });
 
@@ -1640,6 +2149,7 @@ presetTech.onclick = () => {
 
 presetWiki.onclick = () => {
   clearAllTiles();
+  currentGoal = "Research AI across Wikipedia and Reddit";
   const stage = document.getElementById("viewportStage");
   if (stage) stage.scrollTo({ left: 0, top: 0, behavior: "instant" });
 
@@ -1656,11 +2166,12 @@ presetClear.onclick = clearAllTiles;
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && fileSearchModal && !fileSearchModal.classList.contains("hidden")) {
-    fileSearchModal.classList.add("hidden");
+    closeFileModal();
   }
 });
 
 // Initial state
+renderVoiceToggleState();
 updateUIState();
 renderSideShelf();
 renderActivityFeed();
