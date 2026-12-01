@@ -2302,6 +2302,9 @@ function buildBannerFromAnalysis(res) {
     preview = res.payload.fields
       .map((f) => `${f.label || f.key || f.id}: ${f.value}`)
       .join(" • ");
+  } else if (res.type === "assisted_action") {
+    const drafted = res.payload?.value ?? res.payload?.text;
+    if (drafted) preview = `Prompt: "${drafted}"`;
   }
 
   const hasApproveAction = Boolean(
@@ -2340,13 +2343,17 @@ function buildBannerFromAnalysis(res) {
         setHudBadge("green", "AUTOFILL APPROVED");
         hudMessage.textContent = "Injecting approved fields (never auto-submits)...";
       } else if (res.type === "assisted_action" && res.payload) {
+        const drafted = res.payload.value ?? res.payload.text;
+        if (drafted && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(String(drafted)).catch(() => {});
+        }
         port.postMessage({
           type: "ASSISTED_ACTION",
           ...res.payload
         });
         logActivity("FILLED", `Approved assisted action on ${res.payload.tileId || "tile"}`);
         setHudBadge("green", "ACTION APPROVED");
-        hudMessage.textContent = "Executing user-approved assisted action...";
+        hudMessage.textContent = drafted ? `Sent & copied: "${String(drafted).slice(0, 70)}..."` : "Executing user-approved assisted action...";
       } else if (res.type === "compare" && res.payload) {
         if (res.payload.url) {
           spawnTile(res.payload.url, currentDefaultMode);
