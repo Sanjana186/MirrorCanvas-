@@ -226,6 +226,7 @@ const quickFillCloseBtn = document.getElementById("quickFillCloseBtn");
 const pinnedStampsDock = document.getElementById("pinnedStampsDock");
 const pinnedStamps = new Map(); // stampId -> { id, kind, sourceTileId, crop, canvas, ctx, dotEl, metricValEl }
 let quickFillFacts = [];
+const quickFillSelectedSources = new Set();
 
 // Active Tiles, Parked Shelf & Cross-Tab Copilot State
 const tiles = new Map(); // tileId -> TileInstance
@@ -2149,7 +2150,8 @@ async function analyzeTilesSnapshot(snapshotTiles) {
       body: JSON.stringify({
         goal: currentGoal,
         tiles: mergedTiles,
-        approvedDocsOnly: true
+        approvedDocsOnly: true,
+        selectedSources: [...quickFillSelectedSources]
       })
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -2993,20 +2995,85 @@ function updateQuickFillTargetLabel() {
   }
 }
 
-function renderQuickFillPocket() {
-  if (quickFillCount) {
-    quickFillCount.textContent = String(quickFillFacts.length);
+function ensureQuickFillSourcesBar() {
+  if (!quickFillTray) return null;
+  let bar = document.getElementById("quickFillSourcesBar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "quickFillSourcesBar";
+    bar.className = "quick-fill-sources";
+    quickFillTray.insertBefore(bar, quickFillPills);
   }
+  return bar;
+}
+
+function renderQuickFillPocket() {
   updateQuickFillTargetLabel();
   if (!quickFillPills) return;
 
-  if (quickFillFacts.length === 0) {
-    quickFillPills.innerHTML = `<span class="quick-fill-empty">No Vault facts yet — drop PDFs/IDs into MirrorCanvas-Vault or click 📁 Docs.</span>`;
+  // Collect unique source files & per-file fact counts
+  const sourceCounts = new Map();
+  for (const fact of quickFillFacts) {
+    for (const src of fact.sources || []) {
+      sourceCounts.set(src, (sourceCounts.get(src) || 0) + 1);
+    }
+  }
+  // Drop any previously selected file that no longer exists in Vault
+  for (const sel of [...quickFillSelectedSources]) {
+    if (!sourceCounts.has(sel)) quickFillSelectedSources.delete(sel);
+  }
+
+  // Render multi-select file filter chips
+  const sourcesBar = ensureQuickFillSourcesBar();
+  if (sourcesBar) {
+    sourcesBar.innerHTML = "";
+    if (sourceCounts.size > 0) {
+      const allChip = document.createElement("button");
+      allChip.type = "button";
+      allChip.className = `quick-fill-source-chip${quickFillSelectedSources.size === 0 ? " active" : ""}`;
+      allChip.textContent = `All Docs (${quickFillFacts.length})`;
+      allChip.addEventListener("click", () => {
+        quickFillSelectedSources.clear();
+        renderQuickFillPocket();
+      });
+      sourcesBar.appendChild(allChip);
+
+      for (const [src, cnt] of sourceCounts.entries()) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        const isSelected = quickFillSelectedSources.has(src);
+        chip.className = `quick-fill-source-chip${isSelected ? " active" : ""}`;
+        chip.textContent = `${src} (${cnt})`;
+        chip.title = isSelected ? `Click to deselect ${src}` : `Click to include ${src} (multi-select)`;
+        chip.addEventListener("click", () => {
+          if (quickFillSelectedSources.has(src)) {
+            quickFillSelectedSources.delete(src);
+          } else {
+            quickFillSelectedSources.add(src);
+          }
+          renderQuickFillPocket();
+        });
+        sourcesBar.appendChild(chip);
+      }
+    }
+  }
+
+  const visibleFacts =
+    quickFillSelectedSources.size === 0
+      ? quickFillFacts
+      : quickFillFacts.filter((f) => (f.sources || []).some((s) => quickFillSelectedSources.has(s)));
+
+  if (quickFillCount) {
+    quickFillCount.textContent = String(visibleFacts.length);
+  }
+
+  if (visibleFacts.length === 0) {
+    quickFillPills.innerHTML = `<span class="quick-fill-empty">No Vault facts yet — drop PDFs/IDs into MirrorCanvas-Vault or click Docs.</span>`;
     return;
   }
 
   quickFillPills.innerHTML = "";
-  for (const fact of quickFillFacts) {
+  for (const fact of visibleFacts) {
     const label = formatFactKeyLabel(fact.key);
     const pill = document.createElement("button");
     pill.type = "button";

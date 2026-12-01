@@ -156,21 +156,17 @@
     const resLoc = gl.getUniformLocation(program, "u_res");
     const timeLoc = gl.getUniformLocation(program, "u_time");
 
-    let lastRender = 0;
-    function frame(now) {
-      const hasTiles = Boolean(document.querySelector(".tile-card"));
-      if (!document.hidden && (needsStaticRedraw || (!hasTiles && now - lastRender >= 80))) {
-        needsStaticRedraw = false;
-        lastRender = now;
-        const elapsed = (now - startTime) * 0.001;
-        gl.uniform2f(resLoc, width, height);
-        gl.uniform1f(timeLoc, elapsed);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
-      }
-      rafId = requestAnimationFrame(frame);
+    function renderStatic() {
+      gl.uniform2f(resLoc, width, height);
+      gl.uniform1f(timeLoc, 1.4);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
 
-    rafId = requestAnimationFrame(frame);
+    renderStatic();
+    window.addEventListener("resize", () => {
+      resizeCanvas();
+      renderStatic();
+    });
     return true;
   }
 
@@ -178,46 +174,46 @@
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    function draw(now) {
-      if (!document.hidden) {
-        const t = (now - startTime) * 0.0007;
-        ctx.fillStyle = "#FFFFFF";
-        ctx.fillRect(0, 0, width, height);
+    function drawStatic() {
+      const t = 1.4;
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillRect(0, 0, width, height);
 
-        for (let i = 0; i < 6; i++) {
-          const offset = i / 6;
-          const yBase = height * (0.12 + offset * 0.85);
-          const grad = ctx.createLinearGradient(0, yBase - 220, width, yBase + 220);
-          grad.addColorStop(0, "rgba(255, 255, 255, 0)");
-          grad.addColorStop(0.28, "rgba(176, 190, 197, 0.42)");
-          grad.addColorStop(0.48, "rgba(239, 228, 214, 0.34)");
-          grad.addColorStop(0.65, "rgba(207, 216, 220, 0.45)");
-          grad.addColorStop(0.82, "rgba(255, 255, 255, 0.92)");
-          grad.addColorStop(1, "rgba(255, 255, 255, 0)");
+      for (let i = 0; i < 6; i++) {
+        const offset = i / 6;
+        const yBase = height * (0.12 + offset * 0.85);
+        const grad = ctx.createLinearGradient(0, yBase - 220, width, yBase + 220);
+        grad.addColorStop(0, "rgba(255, 255, 255, 0)");
+        grad.addColorStop(0.28, "rgba(176, 190, 197, 0.42)");
+        grad.addColorStop(0.48, "rgba(239, 228, 214, 0.34)");
+        grad.addColorStop(0.65, "rgba(207, 216, 220, 0.45)");
+        grad.addColorStop(0.82, "rgba(255, 255, 255, 0.92)");
+        grad.addColorStop(1, "rgba(255, 255, 255, 0)");
 
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.moveTo(0, height);
-          for (let x = 0; x <= width; x += Math.max(24, Math.floor(width / 28))) {
-            const nx = x / width;
-            const wave =
-              Math.sin(nx * 4.2 + t + i * 1.1) * 90 +
-              Math.cos(nx * 2.4 - t * 0.8 + i) * 55;
-            ctx.lineTo(x, yBase - nx * height * 0.35 + wave);
-          }
-          ctx.lineTo(width, height);
-          ctx.closePath();
-          ctx.fill();
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(0, height);
+        for (let x = 0; x <= width; x += Math.max(24, Math.floor(width / 28))) {
+          const nx = x / width;
+          const wave =
+            Math.sin(nx * 4.2 + t + i * 1.1) * 90 +
+            Math.cos(nx * 2.4 - t * 0.8 + i) * 55;
+          ctx.lineTo(x, yBase - nx * height * 0.35 + wave);
         }
+        ctx.lineTo(width, height);
+        ctx.closePath();
+        ctx.fill();
       }
-      rafId = requestAnimationFrame(draw);
     }
 
-    rafId = requestAnimationFrame(draw);
+    drawStatic();
+    window.addEventListener("resize", () => {
+      resizeCanvas();
+      drawStatic();
+    });
   }
 
   resizeCanvas();
-  window.addEventListener("resize", resizeCanvas);
 
   if (!(gl && initWebGL())) {
     initFallback2D();

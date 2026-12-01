@@ -48,8 +48,16 @@ function pushActivity(entry) {
 // ============================================================================
 app.post("/analyze", async (req, res) => {
   try {
-    const { goal = "", tiles = [], approvedDocsOnly = true } = req.body || {};
-    const result = await analyzeWorkspace({ goal, tiles, approvedDocsOnly }, fileStore);
+    const { goal = "", tiles = [], approvedDocsOnly = true, selectedSources = [] } = req.body || {};
+    const selectedSet = new Set(Array.isArray(selectedSources) ? selectedSources.filter(Boolean) : []);
+    const scopedStore =
+      selectedSet.size > 0
+        ? {
+            getAllFacts: () => fileStore.getAllFacts().filter((f) => selectedSet.has(f.source)),
+            getAllFilesSummary: () => fileStore.getAllFilesSummary().filter((f) => selectedSet.has(f.name))
+          }
+        : fileStore;
+    const result = await analyzeWorkspace({ goal, tiles, approvedDocsOnly }, scopedStore);
     if (result.activityLogEntry) {
       pushActivity(result.activityLogEntry);
     }
