@@ -1,7 +1,7 @@
 let voiceCfg = {
   enabled: false,
   apiKey: "",
-  voiceId: "21m00Tcm4TlvDq8ikWAM",
+  voiceId: "JBFqnCBsd6RMkjVDRZzb",
   ttsModel: "eleven_flash_v2_5",
   sttModel: "scribe_v1"
 };
@@ -105,3 +105,4 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   return false;
 });
+
