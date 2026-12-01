@@ -113,15 +113,15 @@ src/background/tab-manager.js
 - Hunk-level Git pre-commit classification engine [10] — `scripts/classify-commit.js:74`
 
 ## Engineering Commit Story
-`[@_]` (12 recent commits: 92% other · 8% blueprint)
+`[@..]` (12 recent commits: 75% other · 17% blueprint · 8% scribble)
 
 ## Recent Activity
+- `blueprint: update readme note`
+- `scribble: auto-update personalized README [skip ci]`
 - `blueprint: add wHACKiest commit hooks, atomic splitter, README GitHub Action, and Repo X-Ray studio`
 - `feat(canvas): add window.speechSynthesis fallback on SPEAK_RESULT`
 - `Merge integrate/core-helper and manasfirst into machcombined`
 - `improved ui`
-- `Merge remote-tracking branch 'origin/feat/local-helper' into feat/cdp-core`
-- `fix(cdp): capture frame on tab complete and refresh after click so pages render without scrolling`
 
 > **Category Evidence Vote:** AI/ML: 6 pts · Fintech: 5 pts · Web Application: 5 pts · Developer Tool: 5 pts
 
@@ -132,5 +132,3 @@ src/background/tab-manager.js
 
 ---
 _Auto-maintained by **wHACKiest Personalized README Generator** (`AI/ML` profile · engine: `deterministic`)._
-
-<!-- test -->
