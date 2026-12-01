@@ -890,9 +890,9 @@ async function resolveIntentUrls(goal) {
     return curatedFallback;
   }
 
-  const cacheKey = diskCache.makeKey("intent-sets-v2", { goal: cleanGoal.toLowerCase() });
+  const cacheKey = diskCache.makeKey("intent-sets-v3", { goal: cleanGoal.toLowerCase() });
   const systemInstruction = `You are MirrorCanvas's Workflow Set Planner.
-Given a user's goal (e.g. trip planning, job applications, PC build compatibility, or research), propose 2 to 3 curated SETS of popular, trustworthy HTTPS websites the user can choose to open together.
+Given a user's goal (e.g. shopping, trip planning, job applications, PC build compatibility, or research), propose 2 to 3 curated SETS of popular, trustworthy HTTPS websites the user can choose to open together.
 Return strict JSON:
 {
   "sets": [
@@ -904,7 +904,10 @@ Return strict JSON:
     }
   ]
 }
-Each set should have 2-3 real, popular HTTPS URLs (prefer Indian portals like ixigo, MakeMyTrip, Booking.com, Internshala, LinkedIn, MDComputers, Wikipedia, arXiv when relevant). Never invent fake domains.`;
+CRITICAL URL & SPECIFICITY RULES:
+1. NEVER return bare homepages (like https://www.myntra.com/ or https://www.amazon.in/) when the user asks for a specific item or topic! ALWAYS construct deep-linked search/category URLs with the query baked in (e.g., https://www.myntra.com/wedding-saree, https://www.nykaafashion.com/catalogsearch/result/?q=wedding+saree, https://www.amazon.in/s?k=wedding+kurti, https://www.flipkart.com/search?q=wedding+kurti, https://www.ajio.com/search/?text=wedding+ethnic+wear, https://en.wikipedia.org/wiki/Special:Search?search=...).
+2. If the user's request is broad (e.g. "ethnic wear for wedding", "laptop", "data science"), make the 2-3 sets represent distinct sub-categories/choices so the user can pick what they actually want (e.g. Set 1: "Wedding Sarees & Lehengas", Set 2: "Wedding Kurtis & Anarkalis", Set 3: "Indo-Western & Reviews").
+3. Each set should have 2-3 real, popular HTTPS URLs (prefer Indian portals when relevant). Never invent fake domains.`;
 
   const userPrompt = `User goal: ${JSON.stringify(cleanGoal)}`;
 
