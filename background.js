@@ -944,6 +944,47 @@ chrome.runtime.onConnect.addListener((port) => {
         : { ok: false, reason: "offscreen_unavailable" };
       port.postMessage({ type: "TRANSCRIBE_RESULT", ...res });
     }
+
+    // 16. CHROME TAB GROUPS BRIDGE (List existing Chrome Tab Groups & save board to Tab Group)
+    if (msg.type === "GET_TAB_GROUPS") {
+      try {
+        const groups = chrome.tabGroups ? await chrome.tabGroups.query({}) : [];
+        const allTabs = await chrome.tabs.query({});
+        const enriched = groups.map((g) => ({
+          id: g.id,
+          title: g.title || "Untitled Group",
+          color: g.color || "blue",
+          tabs: allTabs
+            .filter((t) => t.groupId === g.id && t.url && /^https?:\/\//i.test(t.url))
+            .map((t) => ({ id: t.id, title: t.title || t.url, url: t.url }))
+        }));
+        port.postMessage({ type: "TAB_GROUPS_LIST", groups: enriched });
+      } catch (err) {
+        port.postMessage({ type: "TAB_GROUPS_LIST", groups: [], error: err.message });
+      }
+    }
+
+    if (msg.type === "SAVE_TAB_GROUP") {
+      try {
+        const tabIds = Array.from(activeTiles.values())
+          .map((t) => t.tabId)
+          .filter(Boolean);
+        if (tabIds.length > 0 && chrome.tabs.group) {
+          const groupId = await chrome.tabs.group({ tabIds });
+          if (chrome.tabGroups && chrome.tabGroups.update) {
+            await chrome.tabGroups.update(groupId, {
+              title: String(msg.title || "MirrorCanvas").slice(0, 32),
+              color: msg.color || "cyan"
+            });
+          }
+          port.postMessage({ type: "TAB_GROUP_SAVED", ok: true, groupId, count: tabIds.length });
+        } else {
+          port.postMessage({ type: "TAB_GROUP_SAVED", ok: false, reason: "no_active_tiles" });
+        }
+      } catch (err) {
+        port.postMessage({ type: "TAB_GROUP_SAVED", ok: false, error: err.message });
+      }
+    }
   });
 
   port.onDisconnect.addListener(() => {

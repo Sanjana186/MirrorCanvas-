@@ -69,6 +69,7 @@
 
       <div class="intent-presets">
         <button type="button" class="ghost-toolbar-btn file-search-trigger" id="openFileSearchBtn" title="Search local files by content to attach">📁 Docs</button>
+        <button type="button" class="ghost-toolbar-btn" id="tabGroupsBtn" title="Import or save Chrome Tab Groups">🗂️ Groups</button>
         <span class="attached-file-chip hidden" id="attachedFileChip" title="Active local document context"></span>
         <button class="ghost-toolbar-btn" id="presetTech" title="Open Hacker News + GitHub Trending">Tech</button>
         <button class="ghost-toolbar-btn" id="presetWiki" title="Open Wikipedia + Reddit">Research</button>
@@ -186,8 +187,31 @@
     </div>
   </div>
 
+  <!-- CHROME TAB GROUPS MODAL -->
+  <div class="modal-backdrop hidden" id="tabGroupsModal" role="dialog" aria-modal="true" aria-labelledby="tabGroupsTitle">
+    <div class="frosted-modal">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <span class="modal-icon">🗂️</span>
+          <div>
+            <h3 id="tabGroupsTitle">Chrome Tab Groups</h3>
+            <p class="modal-subtitle">Pull an existing Chrome Tab Group onto the board, or save your current board as a Chrome Tab Group.</p>
+          </div>
+        </div>
+        <button type="button" class="icon-ghost-btn" id="closeTabGroupsBtn" title="Close modal" aria-label="Close modal">
+          <svg class="lucide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-search-row">
+        <input type="text" id="saveGroupNameInput" autocomplete="off" placeholder='Save current board as group (e.g. "Study Time", "Shopping")...' />
+        <button type="button" class="open-all-btn" id="saveTabGroupBtn">Save Board</button>
+      </div>
+      <div class="file-search-results" id="tabGroupsList"></div>
+    </div>
+  </div>
+
   <!-- FLOATING PROACTIVE COPILOT DOCK -->
-  <footer class="copilot-dock hidden" id="copilotDock">
+  <footer class="copilot-dock" id="copilotDock">
     <div class="copilot-banners" id="copilotBanners" aria-live="polite"></div>
     <div class="copilot-bar">
       <div class="hud-left">
@@ -199,6 +223,7 @@
       </div>
       <div class="tile-rail" id="tileRail" aria-label="Open browser tab cards"></div>
       <div class="hud-right">
+        <button type="button" class="open-all-btn" id="analyzeNowBtn" title="Analyze all open tiles with Gemini now">✨ Analyze Now</button>
         <button type="button" class="checkout-flash-pill hidden" id="checkoutFlashBtn" title="Jump to authentic native Chrome tab for payment">
           <span>🔒 Pay on Official Tab</span>
         </button>

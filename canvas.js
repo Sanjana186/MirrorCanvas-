@@ -958,10 +958,7 @@ function clearAllTiles() {
 
 function syncCopilotDockVisibility() {
   if (!copilotDock) return;
-  const hasBanners = Boolean(copilotBanners && copilotBanners.children.length > 0);
-  const hasCheckout = Boolean(activeCheckoutTileId);
-  const hasTiles = tiles.size > 0;
-  copilotDock.classList.toggle("hidden", !hasTiles && !hasBanners && !hasCheckout);
+  copilotDock.classList.remove("hidden");
 }
 
 function updateUIState() {
@@ -1582,9 +1579,19 @@ async function renderFileSearchResults(query = "") {
         </div>
         <div class="file-result-snippet">${buildSnippetHtml(fileObj.snippet || fileObj.content || "", query)}</div>
       </div>
-      <button type="button" class="file-select-btn">${actionText}</button>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button type="button" class="file-select-btn file-view-btn" title="Open document/image as a tile on the board">Open</button>
+        <button type="button" class="file-select-btn">${actionText}</button>
+      </div>
     `;
-    card.querySelector(".file-select-btn").onclick = () => selectLocalDocument(fileObj);
+    const btns = card.querySelectorAll(".file-select-btn");
+    btns[0].onclick = () => {
+      const viewUrl = `${HELPER_BASE_URL}/docs/view?name=${encodeURIComponent(fileObj.name)}`;
+      spawnTile(viewUrl, "desktop");
+      if (typeof closeFileModal === "function") closeFileModal();
+      logActivity("VAULT", `Opened ${fileObj.name} directly on canvas`);
+    };
+    btns[1].onclick = () => selectLocalDocument(fileObj);
     fileSearchResults.appendChild(card);
   }
 }
@@ -2205,3 +2212,114 @@ updateUIState();
 renderSideShelf();
 renderActivityFeed();
 evaluateProactiveCopilot();
+
+// ============================================================
+// ANALYZE NOW BUTTON + TAB GROUPS BRIDGE + ACTIVITY LOG SYNC
+// ============================================================
+const analyzeNowBtn = document.getElementById("analyzeNowBtn");
+if (analyzeNowBtn) {
+  analyzeNowBtn.onclick = () => {
+    if (tiles.size === 0) {
+      setHudBadge("amber", "NO TILES");
+      hudMessage.textContent = "Open at least 1 website or document tile first, then click Analyze Now.";
+      return;
+    }
+    setHudBadge("amber", "ANALYZING...");
+    hudMessage.textContent = "Reading open tiles with Gemini...";
+    port.postMessage({ type: "EXTRACT_ALL_TILES" });
+    logActivity("AI", "Triggered manual cross-tab analysis");
+  };
+}
+
+const tabGroupsBtn = document.getElementById("tabGroupsBtn");
+const tabGroupsModal = document.getElementById("tabGroupsModal");
+const closeTabGroupsBtn = document.getElementById("closeTabGroupsBtn");
+const tabGroupsList = document.getElementById("tabGroupsList");
+const saveGroupNameInput = document.getElementById("saveGroupNameInput");
+const saveTabGroupBtn = document.getElementById("saveTabGroupBtn");
+
+function closeTabGroupsModal() {
+  if (tabGroupsModal) tabGroupsModal.classList.add("hidden");
+}
+
+if (tabGroupsBtn && tabGroupsModal) {
+  tabGroupsBtn.onclick = () => {
+    tabGroupsModal.classList.remove("hidden");
+    if (tabGroupsList) {
+      tabGroupsList.innerHTML = `<div class="activity-empty">Loading Chrome Tab Groups...</div>`;
+    }
+    port.postMessage({ type: "GET_TAB_GROUPS" });
+  };
+}
+if (closeTabGroupsBtn) closeTabGroupsBtn.onclick = closeTabGroupsModal;
+if (tabGroupsModal) {
+  tabGroupsModal.addEventListener("click", (e) => {
+    if (e.target === tabGroupsModal) closeTabGroupsModal();
+  });
+}
+
+if (saveTabGroupBtn) {
+  saveTabGroupBtn.onclick = () => {
+    const title = (saveGroupNameInput && saveGroupNameInput.value.trim()) || currentGoal || "MirrorCanvas";
+    port.postMessage({ type: "SAVE_TAB_GROUP", title });
+  };
+}
+
+port.onMessage.addListener((m) => {
+  if (m.type === "TAB_GROUPS_LIST" && tabGroupsList) {
+    const groups = Array.isArray(m.groups) ? m.groups : [];
+    if (groups.length === 0) {
+      tabGroupsList.innerHTML = `<div class="activity-empty">No Chrome Tab Groups found in your browser yet. Group some tabs in Chrome or save this board above!</div>`;
+      return;
+    }
+    tabGroupsList.innerHTML = "";
+    for (const g of groups) {
+      const card = document.createElement("div");
+      card.className = "file-result-card";
+      card.innerHTML = `
+        <div class="file-result-info">
+          <div class="file-result-top">
+            <span class="file-result-name">🗂️ <span>${escapeHtml(g.title)}</span></span>
+            <span class="file-result-meta">${g.tabs.length} tab(s) • ${escapeHtml(g.color)}</span>
+          </div>
+          <div class="file-result-snippet">${escapeHtml(g.tabs.map((t) => t.title).join(" • ").slice(0, 140))}</div>
+        </div>
+        <button type="button" class="file-select-btn">Open Group</button>
+      `;
+      card.querySelector(".file-select-btn").onclick = () => {
+        if (g.tabs.length === 0) return;
+        currentGoal = g.title;
+        g.tabs.slice(0, 6).forEach((t, idx) => {
+          setTimeout(() => spawnTile(t.url, currentDefaultMode), idx * 140);
+        });
+        logActivity("BOARD", `Imported Chrome Tab Group "${g.title}" (${g.tabs.length} tabs)`);
+        closeTabGroupsModal();
+      };
+      tabGroupsList.appendChild(card);
+    }
+  }
+
+  if (m.type === "TAB_GROUP_SAVED") {
+    if (m.ok) {
+      setHudBadge("green", "GROUP SAVED");
+      hudMessage.textContent = `Saved ${m.count} board tab(s) into a Chrome Tab Group.`;
+      logActivity("BOARD", `Saved ${m.count} board tabs to Chrome Tab Group`);
+      port.postMessage({ type: "GET_TAB_GROUPS" });
+    } else {
+      setHudBadge("amber", "SAVE SKIPPED");
+      hudMessage.textContent = "Open at least 1 website tile on the board before saving a Tab Group.";
+    }
+  }
+});
+
+// Sync backend Vault/Gemini activity log on startup
+fetch(`${HELPER_BASE_URL}/activity-log`)
+  .then((r) => (r.ok ? r.json() : null))
+  .then((d) => {
+    if (d && Array.isArray(d.entries) && d.entries.length > 0) {
+      d.entries.slice(0, 8).reverse().forEach((e) => {
+        logActivity(String(e.engine || "HELPER").toUpperCase(), e.details || e.action);
+      });
+    }
+  })
+  .catch(() => {});
