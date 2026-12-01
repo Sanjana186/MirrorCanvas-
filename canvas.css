@@ -121,9 +121,7 @@ body {
   position: relative;
   margin: 12px 16px 0 16px;
   padding: 8px 12px;
-  background: var(--glass-chrome);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(255, 255, 255, 0.86);
   border: var(--hairline-glass);
   border-radius: var(--radius-panel);
   box-shadow: var(--hairline-inner), var(--shadow-glass);
@@ -282,9 +280,7 @@ body {
   top: calc(100% + 8px);
   left: 0;
   right: 0;
-  background: var(--glass-modal);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(255, 255, 255, 0.96);
   border: var(--hairline-glass);
   border-radius: var(--radius-card);
   box-shadow: var(--hairline-inner), var(--shadow-elevated);
@@ -528,9 +524,7 @@ body {
   z-index: 110;
   margin: 8px 16px 0 16px;
   padding: 7px 12px;
-  background: var(--glass-chrome);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(255, 255, 255, 0.86);
   border: var(--hairline-glass);
   border-radius: var(--radius-card);
   box-shadow: var(--hairline-inner), var(--shadow-glass);
@@ -678,8 +672,6 @@ body {
   position: relative;
   overflow-x: auto;
   overflow-y: auto;
-  scroll-behavior: smooth;
-  scroll-snap-type: x proximity;
   padding: 4px;
   background: transparent;
 }
@@ -721,7 +713,7 @@ body {
   width: 440px;
   min-width: 110px;
   height: 674px;
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
   border-radius: var(--radius-panel);
   border: var(--hairline-glass);
   box-shadow: var(--hairline-inner), var(--shadow-glass);
@@ -730,11 +722,19 @@ body {
   flex-direction: column;
   overflow: hidden;
   position: relative;
-  contain: layout paint;
-  scroll-snap-align: start;
-  transition: border-color 0.18s ease, box-shadow 0.2s ease, background 0.18s ease, width 0.22s var(--ease-fluid), height 0.22s var(--ease-fluid);
+  contain: layout style paint;
+  transition: border-color 0.16s ease, box-shadow 0.18s ease, background 0.16s ease;
   user-select: none;
   flex-shrink: 0;
+}
+
+.tile-card.resizing,
+.tile-card.dragging {
+  transition: none !important;
+  will-change: width, height, transform;
+}
+.tile-card.resizing canvas {
+  pointer-events: none;
 }
 
 /* Subtle top specular light refraction across cards */
@@ -1072,9 +1072,7 @@ body.mc-dragging-snippet .tile-card {
   gap: 8px;
   padding: 6px 10px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.88);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(15, 23, 42, 0.92);
   color: #ffffff;
   font-family: var(--font-ui);
   font-size: 0.69rem;
@@ -1154,9 +1152,7 @@ body.mc-dragging-snippet .tile-card {
 .stamp-widget {
   pointer-events: auto;
   width: 224px;
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(255, 255, 255, 0.94);
   border: var(--hairline-glass);
   border-radius: var(--radius-card);
   box-shadow: var(--hairline-inner), 0 14px 32px -6px rgba(15, 23, 42, 0.22);
@@ -1291,9 +1287,7 @@ body.mc-dragging-snippet .tile-card {
 .loader-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(247, 245, 242, 0.82);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(247, 245, 242, 0.92);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1339,9 +1333,7 @@ body.mc-dragging-snippet .tile-card {
   gap: 8px;
   padding: 6px 8px 6px 11px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(255, 255, 255, 0.94);
   border: var(--hairline-glass);
   box-shadow: var(--hairline-inner), 0 10px 26px -6px rgba(15, 23, 42, 0.22);
   color: var(--slate-ink);
@@ -1465,9 +1457,7 @@ body.mc-dragging-snippet .tile-card {
 /* COLLAPSIBLE PARKED SHELF SIDEBAR (SMOOTH GPU TRANSITION) */
 .side-shelf {
   width: 232px;
-  background: var(--glass-recessed);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(255, 255, 255, 0.82);
   border: var(--hairline-glass);
   border-radius: var(--radius-panel);
   box-shadow: var(--hairline-inner), var(--shadow-glass);
@@ -1599,9 +1589,7 @@ body.mc-dragging-snippet .tile-card {
 .activity-drawer {
   width: 264px;
   border-radius: var(--radius-panel);
-  background: var(--glass-recessed);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(255, 255, 255, 0.82);
   border: var(--hairline-glass);
   box-shadow: var(--hairline-inner), var(--shadow-glass);
   display: flex;
@@ -1779,9 +1767,7 @@ body.mc-dragging-snippet .tile-card {
 .copilot-dock {
   position: relative;
   margin: 0 16px 12px 16px;
-  background: var(--glass-chrome);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(255, 255, 255, 0.88);
   border: var(--hairline-glass);
   border-radius: var(--radius-panel);
   box-shadow: var(--hairline-inner), var(--shadow-glass);
@@ -2151,9 +2137,7 @@ body.mc-dragging-snippet .tile-card {
   position: fixed;
   inset: 0;
   z-index: 500;
-  background: rgba(15, 23, 42, 0.14);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(15, 23, 42, 0.24);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2166,9 +2150,7 @@ body.mc-dragging-snippet .tile-card {
 .frosted-modal {
   width: min(580px, 100%);
   max-height: 82vh;
-  background: var(--glass-modal);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: rgba(255, 255, 255, 0.96);
   border: var(--hairline-glass);
   border-radius: var(--radius-panel);
   box-shadow: var(--hairline-inner), var(--shadow-elevated);

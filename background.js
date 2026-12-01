@@ -254,8 +254,8 @@ async function extractTileSnapshot(tileId, tile) {
       const inputs = [];
       let inIdx = 0;
       document.querySelectorAll('input, textarea, select, [contenteditable="true"]').forEach((el) => {
-        if (inIdx >= 25 || !isVisible(el)) return;
         const type = (el.getAttribute('type') || el.tagName).toLowerCase();
+        if (inIdx >= 25 || (!isVisible(el) && type !== 'file')) return;
         if (type === 'hidden' || type === 'submit' || type === 'button') return;
         const label = getLabel(el);
         const sensitive =
@@ -1156,6 +1156,7 @@ chrome.runtime.onConnect.addListener((port) => {
           console.warn("Error uploading file via CDP:", err);
         }
       }
+      if (ok) scheduleSnapshot(800, false);
       port.postMessage({ type: "UPLOAD_RESULT", tileId: msg.tileId, ok });
     }
 

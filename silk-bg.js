@@ -23,7 +23,7 @@
   let startTime = performance.now();
 
   function resizeCanvas() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const dpr = window.innerWidth > 1280 ? 1 : Math.min(window.devicePixelRatio || 1, 1.25);
     width = Math.max(1, Math.floor(window.innerWidth * dpr));
     height = Math.max(1, Math.floor(window.innerHeight * dpr));
     if (canvas.width !== width || canvas.height !== height) {

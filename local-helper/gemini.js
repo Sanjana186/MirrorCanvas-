@@ -14,7 +14,7 @@
 const fs = require("fs");
 const fsp = fs.promises;
 const path = require("path");
-const { buildTabSourceProfile, isSensitiveUrl } = require("./sourceModel");
+const { buildTabSourceProfile, isSensitiveUrl, isSensitiveFieldLabel, isPaymentUrl } = require("./sourceModel");
 const { runAgent1 } = require("./agent1");
 const { runAgent2 } = require("./agent2");
 const { TaskContextStore } = require("./taskContext");
@@ -302,10 +302,168 @@ function mapLegacyContract(v2Result) {
  *   -> Agent 2 (Per-group evidence-backed findings + strict quote verification + qualification)
  *   -> Honest UI state + confidence gating
  */
-async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true, manual = false }, fileStore) {
+/**
+ * Beat 1 Rule-Based Job Posting Consent Offer (0 API calls):
+ * Detects a job posting tab when the Vault contains at least one document (resume/profile)
+ * and asks the user for consent before invoking Gemini on their Vault files.
+ */
+function detectJobPostingForConsent(tabSources = [], docSources = []) {
+  if (!Array.isArray(docSources) || docSources.length === 0) return null;
+  if (!Array.isArray(tabSources) || tabSources.length === 0) return null;
+
+  for (const t of tabSources) {
+    if (!t || t.isLocalDoc) continue;
+    const url = String(t.url || "").toLowerCase();
+    const title = String(t.title || "").toLowerCase();
+    const blockText = Array.isArray(t.blocks)
+      ? t.blocks.map((b) => `${b.headingContext || ""} ${b.text || ""}`).join("\n")
+      : "";
+    const text = `${String(t.rawText || t.text || "")}\n${blockText}`.toLowerCase();
+    const combined = `${title}\n${text}`;
+
+    // Skip pure application-form tabs that already look like checkout/submit forms with many empty inputs
+    // unless they also carry full job description sections
+    const hasRequirements = /\b(requirements|qualifications|what you'll need|what we're looking for|must have)\b/i.test(combined);
+    const hasResponsibilities = /\b(responsibilities|what you'll do|about the role|role overview|job description)\b/i.test(combined);
+    const hasApply = /\b(apply now|apply for this|apply|easy apply)\b/i.test(combined);
+    const isJobUrl = /(linkedin\.com\/jobs|greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com|workable\.com|wellfound\.com|ycombinator\.com\/companies|jobs\.|careers\.)/i.test(url);
+
+    let score = 0;
+    if (hasRequirements) score += 2;
+    if (hasResponsibilities) score += 2;
+    if (hasApply) score += 1;
+    if (isJobUrl) score += 1;
+
+    if (score >= 3 || (hasRequirements && hasApply) || (hasResponsibilities && hasApply)) {
+      return t;
+    }
+  }
+  return null;
+}
+
+/**
+ * Rules-First Application Form Autofill (0 API calls):
+ * Matches safe empty inputs on open form tabs against structured facts extracted from
+ * Vault files (resume PDF + profile links text file), attaching source filename per field.
+ */
+function detectRulesFirstAutofill(tabSources = [], fileStore) {
+  if (!fileStore || typeof fileStore.getAllFilesSummary !== "function") return null;
+  const rawDocs = fileStore.getAllFilesSummary();
+  if (!Array.isArray(rawDocs) || rawDocs.length === 0) return null;
+
+  // Prioritize resume / cv / links / profile docs first so job application forms pull from them before unrelated docs
+  const vaultDocs = [...rawDocs].sort((a, b) => {
+    const score = (d) => (/resume|cv|link|profile|portfolio/i.test(d.name || "") ? 0 : 1);
+    return score(a) - score(b);
+  });
+
+  const fieldMatchers = [
+    { factKeys: ["first_name"], inputRe: /\bfirst\s*name|fname|given\s*name\b/i },
+    { factKeys: ["last_name"], inputRe: /\blast\s*name|lname|surname|family\s*name\b/i },
+    { factKeys: ["name", "full_name"], inputRe: /\b(full\s*name|your\s*name|candidate\s*name|applicant\s*name|name)\b/i },
+    { factKeys: ["email"], inputRe: /\b(e-?mail|mail)\b/i },
+    { factKeys: ["phone"], inputRe: /\b(phone|mobile|tel|contact\s*(?:no|number)?)\b/i },
+    { factKeys: ["linkedin"], inputRe: /\blinkedin\b/i },
+    { factKeys: ["github"], inputRe: /\bgithub\b/i },
+    { factKeys: ["portfolio"], inputRe: /\b(portfolio|website|personal\s*site|blog|url)\b/i },
+    { factKeys: ["cgpa", "sgpa"], inputRe: /\b(cgpa|gpa|sgpa)\b/i },
+    { factKeys: ["college"], inputRe: /\b(college|university|school|institution)\b/i },
+    { factKeys: ["branch"], inputRe: /\b(branch|major|degree|department|program)\b/i },
+    { factKeys: ["city"], inputRe: /\b(city|location|current\s*location)\b/i }
+  ];
+
+  const getFieldVal = (doc, factKeys) => {
+    const fields = doc.fields;
+    if (Array.isArray(fields)) {
+      for (const fk of factKeys) {
+        const match = fields.find((f) => f && String(f.key || "").toLowerCase() === fk && f.value);
+        if (match) return String(match.value).trim();
+      }
+    } else if (fields && typeof fields === "object") {
+      for (const fk of factKeys) {
+        if (fields[fk]) return String(fields[fk]).trim();
+      }
+    }
+    return null;
+  };
+
+  for (const t of tabSources) {
+    if (!t || t.isLocalDoc || isPaymentUrl(t.url) || isSensitiveUrl(t.url)) continue;
+    const emptyInputs = (t.inputs || []).filter(
+      (i) => i && i.id && i.empty && !isSensitiveFieldLabel(i.label, i.type)
+    );
+    if (emptyInputs.length === 0) continue;
+
+    const matchedFields = [];
+    const usedSources = new Set();
+    const resumeDoc =
+      vaultDocs.find((d) => /resume|cv/i.test(d.name || "") && /\.(pdf|docx?|txt)$/i.test(d.name || "") && d.path) ||
+      vaultDocs.find((d) => /\.(pdf|docx?)$/i.test(d.name || "") && d.path);
+
+    for (const inp of emptyInputs) {
+      // File upload input (<input type="file">) -> propose attaching the Vault resume directly via CDP on Approve
+      if (String(inp.type || "").toLowerCase() === "file" && resumeDoc) {
+        const fileHay = `${inp.label || ""} ${inp.name || ""}`.toLowerCase();
+        if (!fileHay || /\b(resume|cv|attach|upload|file|document)\b/i.test(fileHay)) {
+          usedSources.add(resumeDoc.name);
+          matchedFields.push({
+            id: inp.id,
+            label: inp.label || "Resume / CV File",
+            value: resumeDoc.name,
+            filePath: resumeDoc.path,
+            isFileUpload: true,
+            source: resumeDoc.name
+          });
+        }
+        continue;
+      }
+
+      const hay = `${inp.label || ""} ${inp.name || ""} ${inp.type || ""}`.trim();
+      if (!hay) continue;
+      const matcher = fieldMatchers.find((m) => m.inputRe.test(hay));
+      if (!matcher) continue;
+
+      let chosenVal = null;
+      let chosenSrc = null;
+      for (const doc of vaultDocs) {
+        const val = getFieldVal(doc, matcher.factKeys);
+        if (val) {
+          chosenVal = val;
+          chosenSrc = doc.name;
+          break;
+        }
+      }
+
+      if (chosenVal && chosenSrc) {
+        usedSources.add(chosenSrc);
+        matchedFields.push({
+          id: inp.id,
+          label: inp.label || inp.name || inp.id,
+          value: chosenVal,
+          source: chosenSrc
+        });
+      }
+    }
+
+    if (matchedFields.length > 0) {
+      return { formTab: t, fields: matchedFields, sources: [...usedSources] };
+    }
+  }
+  return null;
+}
+
+async function analyzeWorkspace(
+  { goal = "", tiles = [], approvedDocsOnly = true, manual = false, runJobMatch = false, targetTileId = null },
+  fileStore
+) {
   const myRevision = ++boardRevision;
-  const trimmedGoal = String(goal || "").trim();
+  const effectiveGoal = runJobMatch
+    ? String(goal || "").trim() ||
+      "Check this job posting against my resume and profile links: list matched skills with resume citations, missing skills found in my projects/links, and any hard eligibility mismatches (graduation year, CGPA, degree)."
+    : String(goal || "").trim();
+  const trimmedGoal = effectiveGoal;
   const hasExplicitGoal = trimmedGoal.length >= 2;
+  const allowManual = Boolean(manual || runJobMatch);
 
   // 1. Build unified SourceProfiles for open browser tabs
   const tabSources = [];
@@ -351,6 +509,152 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
   const allSources = [...tabSources, ...docSources];
   const openTabCount = tabSources.length + openVaultDocNames.size;
 
+  // Beat 1: 0-API-call rule-based consent offer when a job posting is open and Vault has resume/profile files.
+  // AI only runs after the user clicks "Yes" (runJobMatch = true) or enters an explicit goal / manual analyze.
+  if (!runJobMatch && !hasExplicitGoal && !allowManual) {
+    const jobTile = detectJobPostingForConsent(tabSources, docSources);
+    if (jobTile) {
+      const consentFinding = {
+        findingId: `job-consent-${jobTile.sourceId}`,
+        groupId: "job-consent-rule",
+        type: "NEXT_STEP",
+        severity: "info",
+        title: "Job Posting Detected",
+        message: "This looks like a job posting. Want me to check it against your resume and profile links?",
+        reason: "Spotting a job page is a simple rule. The AI only starts when you say yes.",
+        qualification: "0 API calls · Vault stays private until you click Yes.",
+        action: {
+          kind: "job_consent",
+          label: "Yes",
+          tileId: jobTile.sourceId,
+          url: jobTile.url
+        },
+        evidence: [
+          {
+            source_id: jobTile.sourceId,
+            title: jobTile.title || jobTile.url,
+            excerpt: "Matched job posting keywords (Requirements / Responsibilities / Apply)"
+          }
+        ]
+      };
+      const sourceMeta = allSources.map((s) => ({
+        sourceId: s.sourceId,
+        kind: s.kind,
+        title: s.title,
+        role: s.role,
+        readability: s.readability,
+        status: s.sourceId === jobTile.sourceId || s.kind === "vault_doc" ? "INCLUDED" : "IGNORED"
+      }));
+      const consentResult = {
+        version: 2,
+        uiState: "PROACTIVE_OFFER",
+        confidence: 0.92,
+        confidenceTier: "HIGH",
+        checkedSummary: "Spotting a job page is a simple rule. The AI only starts when you say yes.",
+        limitations: [],
+        groups: [],
+        findings: [consentFinding],
+        sources: sourceMeta,
+        excludedSources: [],
+        needsScreenshotTileIds: [],
+        profilerMode: "rules",
+        stale: myRevision !== boardRevision
+      };
+      return {
+        ...consentResult,
+        summary: "Spotting a job page is a simple rule. The AI only starts when you say yes.",
+        type: "job_consent",
+        message: "This looks like a job posting. Want me to check it against your resume and profile links?",
+        actionLabel: "Yes",
+        payload: {
+          tileId: jobTile.sourceId,
+          url: jobTile.url,
+          jobCheckConsent: true
+        },
+        activityLogEntry: {
+          timestamp: new Date().toISOString(),
+          engine: "rules",
+          action: "job_posting_detected",
+          sources: [jobTile.title || jobTile.url],
+          details: "Rule-based detection (0 API calls) — waiting for user consent (Yes) before reading Vault."
+        }
+      };
+    }
+
+    // Rules-First Autofill Fast-Path (0 API calls): propose values with sources on open application forms
+    const autofillMatch = detectRulesFirstAutofill(tabSources, fileStore);
+    if (autofillMatch) {
+      const { formTab, fields, sources } = autofillMatch;
+      const previewLines = fields.map((f) => `${f.label}: ${f.value} (${f.source})`).join(" • ");
+      const fillFinding = {
+        findingId: `rules-autofill-${formTab.sourceId}`,
+        groupId: "rules-autofill",
+        type: "NEXT_STEP",
+        severity: "info",
+        title: `Fill ${fields.length} field${fields.length === 1 ? "" : "s"} from Vault`,
+        message: previewLines,
+        reason: `Matched ${fields.length} safe empty input(s) using rules-first autofill (0 API calls). Approve to fill without submitting.`,
+        qualification: "0 API calls · Approve-only (never auto-submits).",
+        action: {
+          kind: "fill",
+          label: "Approve",
+          tileId: formTab.sourceId,
+          fields
+        },
+        evidence: sources.map((srcName) => ({
+          source_id: `doc:${srcName}`,
+          title: srcName,
+          excerpt: fields
+            .filter((f) => f.source === srcName)
+            .map((f) => `${f.label}: ${f.value}`)
+            .join(", ")
+        }))
+      };
+      const sourceMeta = allSources.map((s) => ({
+        sourceId: s.sourceId,
+        kind: s.kind,
+        title: s.title,
+        role: s.role,
+        readability: s.readability,
+        status: s.sourceId === formTab.sourceId || sources.includes(s.title) ? "INCLUDED" : "IGNORED"
+      }));
+      const fillResult = {
+        version: 2,
+        uiState: "FINDINGS",
+        confidence: 0.94,
+        confidenceTier: "HIGH",
+        checkedSummary: `Rules-first autofill matched ${fields.length} field(s) from ${sources.join(", ")} (0 API calls).`,
+        limitations: [],
+        groups: [],
+        findings: [fillFinding],
+        sources: sourceMeta,
+        excludedSources: [],
+        needsScreenshotTileIds: [],
+        profilerMode: "rules",
+        stale: myRevision !== boardRevision
+      };
+      return {
+        ...fillResult,
+        summary: fillFinding.reason,
+        type: "autofill",
+        message: `Fill ${fields.length} field${fields.length === 1 ? "" : "s"} from ${sources.join(", ")}?`,
+        actionLabel: "Approve",
+        payload: {
+          tileId: formTab.sourceId,
+          fields,
+          sources
+        },
+        activityLogEntry: {
+          timestamp: new Date().toISOString(),
+          engine: "rules",
+          action: "rules_autofill_proposed",
+          sources,
+          details: `Rules-first autofill proposed ${fields.length} field(s) for ${formTab.title} (0 API calls).`
+        }
+      };
+    }
+  }
+
   if (allSources.length === 0 || (openTabCount === 0 && !hasExplicitGoal)) {
     const emptyState = {
       version: 2,
@@ -383,7 +687,7 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
   // Explicit user goals & manual Analyze Now ALWAYS run live; passive background events respect 20s cooldown.
   const now = Date.now();
   const canUseLiveLlm =
-    !isMockMode() && (manual || hasExplicitGoal || now - lastPassiveLlmAt >= PASSIVE_CALL_COOLDOWN_MS);
+    !isMockMode() && (allowManual || hasExplicitGoal || now - lastPassiveLlmAt >= PASSIVE_CALL_COOLDOWN_MS);
 
   // 3. Run Agent 1 (Relevance / Context Agent) with ongoing TaskContext continuity
   const agent1Out = await runAgent1({

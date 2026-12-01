@@ -831,29 +831,49 @@ class TileInstance {
     let startH = 0;
     let startX = 0;
     let startY = 0;
+    let resizeRaf = 0;
+    let pendingW = 0;
+    let pendingH = 0;
 
     this.resizeHandle.addEventListener("mousedown", (e) => {
       e.stopPropagation();
       e.preventDefault();
       isResizing = true;
+      this.isResizing = true;
+      this.card.classList.add("resizing");
       setFocusedTile(this.id);
 
       startW = this.card.offsetWidth;
       startH = this.card.offsetHeight;
       startX = e.clientX;
       startY = e.clientY;
+      pendingW = startW;
+      pendingH = startH;
 
       const onMouseMove = (ev) => {
         if (!isResizing) return;
-        const newW = Math.max(200, Math.min(1600, startW + (ev.clientX - startX)));
-        const newH = Math.max(340, Math.min(1000, startH + (ev.clientY - startY)));
-        this.card.style.width = `${newW}px`;
-        this.card.style.height = `${newH}px`;
+        pendingW = Math.max(200, Math.min(1600, startW + (ev.clientX - startX)));
+        pendingH = Math.max(340, Math.min(1000, startH + (ev.clientY - startY)));
+        if (resizeRaf) return;
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = 0;
+          if (!isResizing) return;
+          this.card.style.width = `${pendingW}px`;
+          this.card.style.height = `${pendingH}px`;
+        });
       };
 
       const onMouseUp = () => {
         if (!isResizing) return;
         isResizing = false;
+        this.isResizing = false;
+        if (resizeRaf) {
+          cancelAnimationFrame(resizeRaf);
+          resizeRaf = 0;
+        }
+        this.card.style.width = `${pendingW}px`;
+        this.card.style.height = `${pendingH}px`;
+        this.card.classList.remove("resizing");
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", onMouseUp);
 
@@ -863,6 +883,9 @@ class TileInstance {
         const curH = this.card.offsetHeight - headerH; // exclude header
         const newMode = curW > 600 ? "desktop" : "mobile";
         this.setSize(curW, curH, newMode, { showLoader: false, manual: true });
+        if (this.img && this.img.complete && this.img.naturalWidth) {
+          this.drawCurrentImage();
+        }
       };
 
       window.addEventListener("mousemove", onMouseMove);
@@ -1198,24 +1221,26 @@ class TileInstance {
     });
   }
 
-  // Latest-frame-wins renderer (drops stale frames if decode is still busy — zero frame backlog lag)
+  // Latest-frame-wins renderer (drops stale frames if decode is still busy or tile is actively resizing)
   renderFrame(base64Data) {
     this.loader.style.display = "none";
-    if (this.decodingFrame) {
+    if (this.isResizing || this.decodingFrame) {
       this.pendingFrameData = base64Data;
       return;
     }
     this.decodingFrame = true;
     const finish = () => {
       this.decodingFrame = false;
-      if (this.pendingFrameData) {
+      if (!this.isResizing && this.pendingFrameData) {
         const next = this.pendingFrameData;
         this.pendingFrameData = null;
         this.renderFrame(next);
       }
     };
     this.img.onload = () => {
-      this.drawCurrentImage();
+      if (!this.isResizing) {
+        this.drawCurrentImage();
+      }
       finish();
     };
     this.img.onerror = finish;
@@ -2722,14 +2747,18 @@ function buildV2BannersFromAnalysis(res) {
     const hasApproveAction = Boolean(act && act.kind);
     const approveLabel = act?.label || "Approve";
     const inTilePrefix = f.type === "CONFLICT" ? "⚠️" : f.type === "GAP" ? "🔎" : "💡";
+    const inTileText =
+      act && act.kind === "job_consent"
+        ? "💡 Check job against resume & links?"
+        : `${inTilePrefix} ${f.title}`;
 
     out.push({
       id: idSeed,
       tileId: targetTileId,
-      inTileText: `${inTilePrefix} ${f.title}`,
+      inTileText,
       inTileBtnLabel: approveLabel.length <= 16 ? approveLabel : "Approve",
       severity: severityClass,
-      sourceTag: `${icon}<span>${escapeHtml(f.type)}</span>`,
+      sourceTag: `${icon}<span>${escapeHtml(act?.kind === "job_consent" ? "RULE (0 API)" : f.type)}</span>`,
       title: f.title,
       preview: f.message,
       reason: f.reason || "",
@@ -2737,13 +2766,64 @@ function buildV2BannersFromAnalysis(res) {
       evidence: evList,
       hasApproveAction,
       approveLabel,
-      onApprove: () => {
+      onApprove: async () => {
         if (!act) return;
-        if (act.kind === "fill" && act.tileId && Array.isArray(act.fields)) {
-          port.postMessage({ type: "APPLY_FILL", tileId: act.tileId, fields: act.fields });
-          logActivity("FILLED", `Approved ${act.fields.length} field(s) on ${act.tileId}`);
+        if (act.kind === "job_consent") {
+          logActivity("ACTION", "Approved resume & profile link check for job posting");
+          setHudBadge("blue", "CHECKING RESUME");
+          hudMessage.textContent = "Checking job requirements against your resume & profile links...";
+          try {
+            const resp = await fetch(`${HELPER_BASE_URL}/analyze`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                goal: currentGoal,
+                tiles: lastMergedSnapshots,
+                approvedDocsOnly: true,
+                manual: true,
+                runJobMatch: true,
+                targetTileId: act.tileId || null
+              })
+            });
+            if (resp.ok) {
+              const nextAnalysis = await resp.json();
+              latestAnalysis = nextAnalysis;
+              if (nextAnalysis.activityLogEntry) {
+                logActivity("AI", nextAnalysis.activityLogEntry.details || "Job match complete");
+              }
+              setHudBadge("green", nextAnalysis.uiState || "READY");
+              hudMessage.textContent = nextAnalysis.checkedSummary || "Resume check complete.";
+              evaluateProactiveCopilot();
+            } else {
+              setHudBadge("amber", "CHECK FAILED");
+            }
+          } catch (err) {
+            console.warn("[MirrorCanvas] job_consent check failed:", err);
+            setHudBadge("amber", "HELPER OFFLINE");
+          }
+        } else if (act.kind === "fill" && act.tileId && Array.isArray(act.fields)) {
+          const textFields = act.fields.filter((f) => !f.isFileUpload);
+          const fileFields = act.fields.filter((f) => f.isFileUpload && f.filePath);
+          if (textFields.length > 0) {
+            port.postMessage({ type: "APPLY_FILL", tileId: act.tileId, fields: textFields });
+          }
+          for (const ff of fileFields) {
+            port.postMessage({
+              type: "UPLOAD_FILE",
+              tileId: act.tileId,
+              selector: ff.id ? `input[data-mc-id="${ff.id}"]` : 'input[type="file"]',
+              files: [ff.filePath]
+            });
+          }
+          const summaryParts = [];
+          if (textFields.length > 0) summaryParts.push(`${textFields.length} field(s)`);
+          if (fileFields.length > 0) summaryParts.push(`${fileFields.length} resume file`);
+          logActivity("FILLED", `Approved ${summaryParts.join(" + ")} on ${act.tileId}`);
           setHudBadge("green", "AUTOFILL APPROVED");
-          hudMessage.textContent = "Injecting approved fields (never auto-submits)...";
+          hudMessage.textContent =
+            fileFields.length > 0
+              ? "Filling approved fields & attaching Vault resume (never auto-submits)..."
+              : "Injecting approved fields (never auto-submits)...";
         } else if (act.kind === "prompt" && act.tileId && act.value) {
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(String(act.value)).catch(() => {});
@@ -2928,6 +3008,13 @@ port.onMessage.addListener((m) => {
         tile.canvas.focus({ preventScroll: true });
       }
       evaluateProactiveCopilot();
+      // SPA follow-up probe: dynamic job boards (LinkedIn, Greenhouse, Lever, YC) often render
+      // Requirements/Responsibilities ~2-3s after initial load. Re-extract once cleanly.
+      clearTimeout(tile._spaExtractTimer);
+      tile._spaExtractTimer = setTimeout(() => {
+        if (!tiles.has(m.tileId)) return;
+        port.postMessage({ type: "EXTRACT_ALL_TILES" });
+      }, 3000);
     }
   }
 

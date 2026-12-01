@@ -294,11 +294,145 @@ function validateAndDeduplicateFindings(rawFindings = [], contextPackage, option
 }
 
 /**
+ * Beat 3 Hard Eligibility Catch Detector:
+ * Cross-checks job posting hard constraints (graduation year/batch, minimum CGPA, on-site location)
+ * against the user's Vault documents (resume / marksheet / profile) with verbatim block citations.
+ */
+function detectJobEligibilityCatches(contextPackage) {
+  const sources = Array.isArray(contextPackage?.sources) ? contextPackage.sources : [];
+  const docSources = sources.filter((s) => s.kind === "vault_doc" || s.role === "SOURCE_OF_TRUTH");
+  const tabSources = sources.filter((s) => s.kind === "tab" && !s.isLocalDoc);
+  if (docSources.length === 0 || tabSources.length === 0) return [];
+
+  const catches = [];
+  const jobTabs = tabSources.filter((t) => {
+    const allTxt = `${t.title || ""} ${(t.selectedBlocks || []).map((b) => b.text).join(" ")}`.toLowerCase();
+    return /\b(requirements|qualifications|responsibilities|apply|graduates?|cgpa|gpa|batch|intern|engineer|role)\b/i.test(allTxt);
+  });
+  if (jobTabs.length === 0) return [];
+
+  // 1. Graduation Year / Batch Catch (e.g. "2026 graduates only" vs resume "2027")
+  const jobGradRe =
+    /(?:\b(202\d)\s*(?:graduates?|batch|pass\s*-?\s*out|cohort|only)\b|\b(?:class\s+of|graduating\s+(?:in|by)?|graduates?\s+(?:from|of)|only\s+for)\s*(202\d)\b)/gi;
+  const resumeGradRe =
+    /(?:graduat(?:ion|ing)|expected(?:\s+graduation)?|class\s+of|batch(?:\s+of)?|b\.?\s*tech|b\.?\s*e\.?|m\.?\s*tech|b\.?\s*s\.?|degree|pass\s*-?\s*out)[^.\n]{0,50}?\b(202\d)\b|\b(202\d)\s*(?:-\s*202\d\s*)?(?:batch|graduate|expected)\b/i;
+
+  for (const jt of jobTabs) {
+    let jobGradBlock = null;
+    const requiredYears = new Set();
+    for (const blk of jt.selectedBlocks || []) {
+      const txt = String(blk.text || "");
+      let m;
+      jobGradRe.lastIndex = 0;
+      while ((m = jobGradRe.exec(txt)) !== null) {
+        const yr = m[1] || m[2];
+        if (yr) {
+          requiredYears.add(yr);
+          if (!jobGradBlock) jobGradBlock = blk;
+        }
+      }
+    }
+
+    if (requiredYears.size > 0 && jobGradBlock) {
+      for (const doc of docSources) {
+        let userYear = null;
+        let docGradBlock = null;
+        for (const blk of doc.selectedBlocks || []) {
+          const txt = String(blk.text || "");
+          const m = txt.match(resumeGradRe);
+          if (m) {
+            userYear = m[1] || m[2];
+            docGradBlock = blk;
+            break;
+          }
+          // Fallback 1: date range like "2023 - 2027" in education/resume block
+          const rangeMatch = txt.match(/\b20\d{2}\s*[-–—to]+\s*(202\d)\b/i);
+          if (rangeMatch && /\b(b\.?\s*tech|b\.?\s*e|university|college|institute|education|cgpa|gpa|degree|engineering)\b/i.test(txt)) {
+            userYear = rangeMatch[1];
+            docGradBlock = blk;
+            break;
+          }
+          // Fallback 2: ongoing 4-year undergrad degree like "B.E. ... Oct 2024 – Present" -> 2028
+          const presentMatch = txt.match(/\b(202\d)\s*[-–—to]+\s*(?:present|current|ongoing)\b/i);
+          if (presentMatch && /\b(b\.?\s*tech|b\.?\s*e|bachelor|engineering|university|college|cgpa)\b/i.test(txt)) {
+            const startYr = parseInt(presentMatch[1], 10);
+            if (!Number.isNaN(startYr)) {
+              userYear = String(startYr + 4);
+              docGradBlock = blk;
+              break;
+            }
+          }
+        }
+        if (userYear && docGradBlock && !requiredYears.has(userYear)) {
+          const reqList = [...requiredYears].join("/");
+          catches.push({
+            type: "CONFLICT",
+            title: "This role may not accept your graduation year.",
+            severity: "critical",
+            message: `This role may not accept your graduation year. ${jt.title} specifies ${reqList} graduates, while ${doc.title} shows ${userYear}.`,
+            evidence: [
+              { source_id: jt.sourceId, block_id: jobGradBlock.blockId, quote: jobGradBlock.text.slice(0, 140) },
+              { source_id: doc.sourceId, block_id: docGradBlock.blockId, quote: docGradBlock.text.slice(0, 140) }
+            ],
+            reason: `Hard graduation-year eligibility mismatch (${reqList} required vs ${userYear} in your Vault document).`,
+            confidence: 0.94,
+            action: { kind: "focus", label: "Review Job", tileId: jt.sourceId }
+          });
+          break;
+        }
+      }
+    }
+
+    // 2. Minimum CGPA / GPA Catch (e.g. "Minimum CGPA 8.5" vs resume "7.8")
+    const jobCgpaRe = /(?:min(?:imum)?\s*(?:required\s*)?(?:cgpa|gpa)|(?:cgpa|gpa)\s*(?:of|>=|at\s+least|above|:))\s*[:=\-]?\s*(\d(?:\.\d{1,2})?)/i;
+    const docCgpaRe = /\b(?:cgpa|cumulative\s*gpa|gpa)\s*[:=\-]?\s*(\d(?:\.\d{1,2})?)/i;
+    let jobCgpaBlock = null;
+    let minCgpa = null;
+    for (const blk of jt.selectedBlocks || []) {
+      const m = String(blk.text || "").match(jobCgpaRe);
+      if (m) {
+        minCgpa = parseFloat(m[1]);
+        jobCgpaBlock = blk;
+        break;
+      }
+    }
+    if (minCgpa !== null && !Number.isNaN(minCgpa) && jobCgpaBlock) {
+      for (const doc of docSources) {
+        for (const blk of doc.selectedBlocks || []) {
+          const m = String(blk.text || "").match(docCgpaRe);
+          if (m) {
+            const userCgpa = parseFloat(m[1]);
+            if (!Number.isNaN(userCgpa) && userCgpa < minCgpa) {
+              catches.push({
+                type: "CONFLICT",
+                title: "This role may not accept your CGPA.",
+                severity: "critical",
+                message: `This role may not accept your CGPA. ${jt.title} requires minimum ${minCgpa}, while ${doc.title} shows ${userCgpa}.`,
+                evidence: [
+                  { source_id: jt.sourceId, block_id: jobCgpaBlock.blockId, quote: jobCgpaBlock.text.slice(0, 140) },
+                  { source_id: doc.sourceId, block_id: blk.blockId, quote: blk.text.slice(0, 140) }
+                ],
+                reason: `Hard CGPA eligibility mismatch (minimum ${minCgpa} required vs ${userCgpa} in your Vault document).`,
+                confidence: 0.93,
+                action: { kind: "focus", label: "Review Job", tileId: jt.sourceId }
+              });
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return catches;
+}
+
+/**
  * Deterministic universal fallback (ONLY used if Gemini is offline/mocked/rate-limited).
  * Zero domain hardcoding: works purely off universal typed-entity links & safe empty form fields.
  */
 function deterministicAnalyzePackage(contextPackage, explicitGoal = "") {
-  const findings = [];
+  const findings = [...detectJobEligibilityCatches(contextPackage)];
   const sourceMap = new Map((contextPackage.sources || []).map((s) => [s.sourceId, s]));
   const blockMap = new Map();
   for (const s of contextPackage.sources || []) {
@@ -493,7 +627,24 @@ async function runAgent2({
     engine = "local-fallback";
   }
 
-  const verifiedFindings = validateAndDeduplicateFindings(rawResult.findings || [], contextPackage, {
+  // Ensure Beat 3 hard eligibility catches (graduation year, minimum CGPA) are always surfaced
+  // even if the LLM focused only on skills.
+  const combinedRawFindings = [...(Array.isArray(rawResult.findings) ? rawResult.findings : [])];
+  const eligibilityCatches = detectJobEligibilityCatches(contextPackage);
+  for (const ec of eligibilityCatches) {
+    const isGrad = /graduation year/i.test(ec.title);
+    const alreadyCovered = combinedRawFindings.some((f) => {
+      const hay = `${f.title || ""} ${f.message || ""}`.toLowerCase();
+      return isGrad
+        ? /graduation|graduat|batch|class of|202\d/.test(hay) && f.type === "CONFLICT"
+        : /cgpa|gpa/.test(hay) && f.type === "CONFLICT";
+    });
+    if (!alreadyCovered) {
+      combinedRawFindings.unshift(ec);
+    }
+  }
+
+  const verifiedFindings = validateAndDeduplicateFindings(combinedRawFindings, contextPackage, {
     responseDepth,
     isDismissed
   });

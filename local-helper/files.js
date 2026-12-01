@@ -148,6 +148,34 @@ function extractFactsFromText(rawText, fileName) {
   const companyMatch = safeText.match(/(?:company|employer|organization)\s*[:=\-]\s*([^\r\n|;]{2,60})/i);
   if (companyMatch) addFact("company", companyMatch[1]);
 
+  // First / Last Name split when full name is present
+  const nameFact = facts.find((f) => f.key === "name");
+  if (nameFact && nameFact.value) {
+    const parts = String(nameFact.value).trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      addFact("first_name", parts[0]);
+      addFact("last_name", parts.slice(1).join(" "));
+    } else if (parts.length === 1) {
+      addFact("first_name", parts[0]);
+    }
+  }
+
+  // Profile Links (LinkedIn, GitHub, Portfolio / Website)
+  const linkedinMatch =
+    safeText.match(/https?:\/\/(?:[a-z]+\.)?linkedin\.com\/in\/[^\s|;,)\]"'<>]+/i) ||
+    safeText.match(/\blinkedin\s*[:=\-]\s*(https?:\/\/[^\s|;,)\]"'<>]+|(?:www\.)?linkedin\.com\/in\/[^\s|;,)\]"'<>]+)/i);
+  if (linkedinMatch) addFact("linkedin", linkedinMatch[1] || linkedinMatch[0]);
+
+  const githubMatch =
+    safeText.match(/https?:\/\/(?:www\.)?github\.com\/[^\s|;,)\]"'<>]+/i) ||
+    safeText.match(/\bgithub\s*[:=\-]\s*(https?:\/\/[^\s|;,)\]"'<>]+|(?:www\.)?github\.com\/[^\s|;,)\]"'<>]+)/i);
+  if (githubMatch) addFact("github", githubMatch[1] || githubMatch[0]);
+
+  const portfolioMatch = safeText.match(
+    /\b(?:portfolio|website|personal\s*site|blog)\s*[:=\-]\s*(https?:\/\/[^\s|;,)\]"'<>]+)/i
+  );
+  if (portfolioMatch) addFact("portfolio", portfolioMatch[1]);
+
   return facts;
 }
 

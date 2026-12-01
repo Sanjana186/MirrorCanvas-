@@ -51,8 +51,18 @@ function pushActivity(entry) {
 // ============================================================================
 app.post("/analyze", async (req, res) => {
   try {
-    const { goal = "", tiles = [], approvedDocsOnly = true, manual = false } = req.body || {};
-    const result = await analyzeWorkspace({ goal, tiles, approvedDocsOnly, manual }, fileStore);
+    const {
+      goal = "",
+      tiles = [],
+      approvedDocsOnly = true,
+      manual = false,
+      runJobMatch = false,
+      targetTileId = null
+    } = req.body || {};
+    const result = await analyzeWorkspace(
+      { goal, tiles, approvedDocsOnly, manual, runJobMatch, targetTileId },
+      fileStore
+    );
     if (result.activityLogEntry) {
       pushActivity(result.activityLogEntry);
     }
