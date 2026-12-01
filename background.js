@@ -570,7 +570,7 @@ chrome.runtime.onConnect.addListener((port) => {
       await cleanupAllTiles();
     }
 
-    // 3. RELAY CLICKS
+    // 3. RELAY CLICKS (Non-blocking + immediate visual refresh for background tabs)
     if (msg.type === "CLICK") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -579,39 +579,56 @@ chrome.runtime.onConnect.addListener((port) => {
         const curH = tile.height || MOBILE_VIEWPORT.height;
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
+        const clickTime = Date.now();
 
-        try {
-          chrome.scripting.executeScript({
+        (async () => {
+          const domRes = await chrome.scripting.executeScript({
             target: { tabId: tile.tabId },
             func: (clickX, clickY) => {
               const el = document.elementFromPoint(clickX, clickY);
-              if (el) {
-                if (el.focus) el.focus();
-                const anchor = el.closest ? el.closest('a') : null;
-                if (anchor) {
-                  if (anchor.target === '_blank') anchor.target = '_self';
-                  if (anchor.href && !anchor.href.startsWith('javascript:')) {
-                    window.location.href = anchor.href;
-                    return;
-                  }
-                  anchor.click();
-                  return;
+              if (!el) return { navigated: false };
+              if (el.focus) el.focus();
+              const anchor = el.closest ? el.closest('a') : null;
+              if (anchor) {
+                if (anchor.target === '_blank') anchor.target = '_self';
+                if (anchor.href && !anchor.href.startsWith('javascript:')) {
+                  window.location.href = anchor.href;
+                  return { navigated: true };
                 }
-                const btn = el.closest ? el.closest('button') : null;
-                if (btn) {
-                  btn.click();
-                  return;
-                }
-                el.click();
+                anchor.click();
+                return { navigated: true };
               }
+              const btn = el.closest ? el.closest('button') : null;
+              if (btn) {
+                btn.click();
+                return { navigated: false };
+              }
+              el.click();
+              return { navigated: false };
             },
             args: [x, y]
-          }).catch(() => {});
+          }).catch(() => null);
 
-          await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-          await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-          await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
-        } catch (_) {}
+          const alreadyNavigated = domRes && domRes[0] && domRes[0].result && domRes[0].result.navigated;
+          if (!alreadyNavigated) {
+            sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }).catch(() => {});
+            sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }).catch(() => {});
+          }
+
+          // Force visual refresh on background tab after click/navigation
+          [150, 600].forEach((delay) => {
+            setTimeout(() => {
+              if ((tile.lastFrameAt || 0) < clickTime + delay - 40) {
+                sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 70 }).then((res) => {
+                  if (res && res.data) {
+                    tile.lastFrameAt = Date.now();
+                    port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
+                  }
+                }).catch(() => {});
+              }
+            }, delay);
+          });
+        })().catch(() => {});
       }
     }
 
@@ -657,10 +674,10 @@ chrome.runtime.onConnect.addListener((port) => {
       }
     }
 
-    // 5. RELAY TOUCH DRAG / SWIPE
+    // 5. RELAY TOUCH DRAG / SWIPE (Only in mobile mode so desktop clicks don't conflict)
     if (msg.type === "TOUCH_EVENT") {
       const tile = activeTiles.get(msg.tileId);
-      if (tile && tile.isAttached) {
+      if (tile && tile.isAttached && tile.mode !== "desktop") {
         const curW = tile.width || MOBILE_VIEWPORT.width;
         const curH = tile.height || MOBILE_VIEWPORT.height;
         try {
