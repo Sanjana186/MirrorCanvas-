@@ -301,6 +301,15 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
       }
     }
     if (changeInfo.status === "complete") {
+      // Capture an immediate frame when navigation finishes so clicked links render without needing a scroll
+      setTimeout(() => {
+        sendCdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 70 }).then((res) => {
+          if (res && res.data && activePort) {
+            tile.lastFrameAt = Date.now();
+            activePort.postMessage({ type: "FRAME", tileId, data: res.data });
+          }
+        }).catch(() => {});
+      }, 120);
       scheduleSnapshot(1500, false);
     }
   }
@@ -616,16 +625,14 @@ chrome.runtime.onConnect.addListener((port) => {
           }
 
           // Force visual refresh on background tab after click/navigation
-          [150, 600].forEach((delay) => {
+          [150, 500, 1100].forEach((delay) => {
             setTimeout(() => {
-              if ((tile.lastFrameAt || 0) < clickTime + delay - 40) {
-                sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 70 }).then((res) => {
-                  if (res && res.data) {
-                    tile.lastFrameAt = Date.now();
-                    port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
-                  }
-                }).catch(() => {});
-              }
+              sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 70 }).then((res) => {
+                if (res && res.data) {
+                  tile.lastFrameAt = Date.now();
+                  port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
+                }
+              }).catch(() => {});
             }, delay);
           });
         })().catch(() => {});
