@@ -1,0 +1,6 @@
+node_modules/
+.env
+.cache/
+.picked-files.json
+eng.traineddata
+*.log
