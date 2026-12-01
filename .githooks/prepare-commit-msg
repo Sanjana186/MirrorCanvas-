@@ -49,38 +49,33 @@ if (commitSource === "message" && existingPrefixMatch && VALID_PREFIXES.has(exis
 // If running in non-interactive mode (e.g. CI / scripts) or developer passed -m without prefix:
 // Auto-prefix `-m` message if non-interactive; otherwise open interactive review on TTY!
 function openTtyStream() {
-  try {
-    if (process.platform === "win32") {
-      return fs.createReadStream("CONIN$");
+  const candidates = process.platform === "win32" ? ["\\\\.\\CONIN$", "CONIN$"] : ["/dev/tty"];
+  for (const dev of candidates) {
+    try {
+      const fd = fs.openSync(dev, "r");
+      const stream = fs.createReadStream(null, { fd, autoClose: true });
+      stream.on("error", () => {});
+      return stream;
+    } catch (_) {
+      // Try next candidate
     }
-    return fs.createReadStream("/dev/tty");
-  } catch (_) {
-    return null;
   }
+  return null;
 }
 
 async function interactiveReview() {
   const ttyIn = process.env.WHACKIEST_NON_INTERACTIVE === "true" ? null : openTtyStream();
 
-  // If no TTY available, pre-fill the commit message file cleanly so git editor shows it
+  // If no TTY available, pre-fill the commit message file cleanly so git commits with the prefix
   if (!ttyIn) {
-    const finalMsg =
+    const cleanDesc =
       commitSource === "message" && firstLine
-        ? `${suggestion.prefix}: ${firstLine}`
-        : suggestion.suggestedMessage;
+        ? firstLine.replace(/^[a-z]+(\([^)]*\))?:\s*/i, "").trim()
+        : suggestion.description;
+    const finalMsg = cleanDesc ? `${suggestion.prefix}: ${cleanDesc}` : suggestion.suggestedMessage;
 
-    const comments = [
-      "",
-      "# [wHACKiest Commit Classifier]",
-      `# Suggested: ${suggestion.suggestedMessage}`,
-      `# Candidates: ${(suggestion.ranked || []).map((r) => `${r.prefix} (${r.confidence}%)`).join(", ")}`,
-      suggestion.ambiguityNote ? `# Note: ${suggestion.ambiguityNote}` : null,
-      "# Valid prefixes: whack | unbreak | polish | brainwave | experiment | blueprint | scribble | tune | checkpoint"
-    ]
-      .filter(Boolean)
-      .join("\n");
-
-    fs.writeFileSync(commitMsgFile, `${finalMsg}\n${comments}\n`, "utf8");
+    fs.writeFileSync(commitMsgFile, `${finalMsg}\n`, "utf8");
+    console.log(`\n[wHACKiest] Auto-prefixed commit: ${finalMsg}\n`);
     process.exit(0);
   }
 

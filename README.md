@@ -132,3 +132,5 @@ src/background/tab-manager.js
 
 ---
 _Auto-maintained by **wHACKiest Personalized README Generator** (`AI/ML` profile · engine: `deterministic`)._
+
+<!-- test -->
