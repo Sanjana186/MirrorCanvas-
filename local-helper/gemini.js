@@ -262,7 +262,292 @@ function extractRupeeNumbers(text = "") {
   return nums;
 }
 
+function extractAmountsNearContext(text = "") {
+  const nums = [];
+  const matches = String(text || "").matchAll(
+    /(?:₹|rs\.?\s*|inr\s*)(\d[\d,]*(?:\.\d{1,2})?)|\b(\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?)\b/gi
+  );
+  for (const m of matches) {
+    const raw = (m[1] || m[2] || "").replace(/,/g, "");
+    const val = parseFloat(raw);
+    if (!Number.isNaN(val) && val >= 100 && val <= 100000000) nums.push(val);
+  }
+  return nums;
+}
+
+function parseShortDateDay(str = "") {
+  const months = {
+    jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+    jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11
+  };
+  const m1 = String(str).match(/\b(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i);
+  if (m1) {
+    return {
+      label: `${m1[1]} ${m1[2].slice(0, 1).toUpperCase()}${m1[2].slice(1, 3).toLowerCase()}`,
+      ts: Date.UTC(2026, months[m1[2].toLowerCase()], parseInt(m1[1], 10))
+    };
+  }
+  const m2 = String(str).match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})\b/i);
+  if (m2) {
+    return {
+      label: `${m2[2]} ${m2[1].slice(0, 1).toUpperCase()}${m2[1].slice(1, 3).toLowerCase()}`,
+      ts: Date.UTC(2026, months[m2[1].toLowerCase()], parseInt(m2[2], 10))
+    };
+  }
+  return null;
+}
+
+function runInvoiceReconciliationRule(goal = "", tiles = [], docSnippets = []) {
+  const invRe = /\b(?:invoice|inv)\.?\s*#?\s*([A-Z0-9-]{3,12})\b/i;
+
+  const invoiceDocs = [];
+  for (const d of docSnippets || []) {
+    const txt = String(d.text || "");
+    const m = txt.match(invRe) || String(d.source || "").match(invRe);
+    if (!m) continue;
+    const amounts = extractAmountsNearContext(txt);
+    const dueMatch = txt.match(/due\s*(?:date|by|on)?\s*[:=\-]?\s*([0-9]{1,2}\s+[a-z]{3,9}|[a-z]{3,9}\s+[0-9]{1,2})/i);
+    if (amounts.length > 0) {
+      invoiceDocs.push({
+        invoiceId: m[1],
+        source: d.source || "Vault Invoice",
+        amount: amounts[0],
+        dueDate: dueMatch ? parseShortDateDay(dueMatch[1]) : null
+      });
+    }
+  }
+
+  let emailTile = null;
+  let emailAgreedAmount = null;
+  let emailInvoiceId = null;
+
+  let paymentTile = null;
+  let paymentAmount = null;
+  let paymentDate = null;
+  let paymentInvoiceId = null;
+
+  let invoiceTile = null;
+  let invoiceTileAmount = null;
+  let invoiceTileDueDate = null;
+  let invoiceTileIdRef = null;
+
+  let trackerTile = null;
+
+  for (const t of tiles || []) {
+    const txt = String(t.text || "");
+    const titleUrl = `${t.title || ""} ${t.url || ""}`.toLowerCase();
+    const m = txt.match(invRe);
+    const amounts = extractAmountsNearContext(txt);
+
+    const isTracker = /\b(tracker|spreadsheet|ledger|client\s*payments)\b/i.test(titleUrl + " " + txt) &&
+      Array.isArray(t.inputs) && t.inputs.some((i) => /balance|pending|status|agreed/i.test(`${i.label || ""} ${i.name || ""}`));
+    if (isTracker && !trackerTile) {
+      trackerTile = t;
+      continue;
+    }
+
+    const isBankAlert = /\b(received\s+from|credited|deposited|neft|imps|upi\s+credit|bank\s+alert|settlement|payment\s*(?:dashboard|received|history)|bank\s*statement)\b/i.test(
+      titleUrl + " " + txt
+    );
+    const isMailSite = /\b(mail\.google\.com|outlook\.live\.com|outlook\.office|inbox|gmail|thread|re:|subject:|freelancer:|client:)\b/i.test(
+      titleUrl + " " + txt
+    );
+
+    const isPayment = isBankAlert && amounts.length > 0;
+    if (isPayment && !paymentTile) {
+      paymentTile = t;
+      paymentAmount = amounts[0];
+      paymentInvoiceId = m ? m[1] : null;
+      const onDate = txt.match(/(?:on|date|received[^.\n]{0,30}|credited[^.\n]{0,30})\s*([0-9]{1,2}\s+[a-z]{3,9}|[a-z]{3,9}\s+[0-9]{1,2})/i);
+      paymentDate = onDate ? parseShortDateDay(onDate[1]) : parseShortDateDay(txt);
+      continue;
+    }
+
+    const isEmail = isMailSite && amounts.length > 0;
+    if (isEmail && !emailTile) {
+      emailTile = t;
+      emailAgreedAmount = amounts[amounts.length - 1];
+      emailInvoiceId = m ? m[1] : null;
+      continue;
+    }
+
+    const isInvoicePage = /\b(invoice|amount\s*due|bill\s*to)\b/i.test(titleUrl + " " + txt) && amounts.length > 0;
+    if (isInvoicePage && !invoiceTile) {
+      invoiceTile = t;
+      invoiceTileAmount = amounts[0];
+      invoiceTileIdRef = m ? m[1] : null;
+      const dueMatch = txt.match(/due\s*(?:date|by|on)?\s*[:=\-]?\s*([0-9]{1,2}\s+[a-z]{3,9}|[a-z]{3,9}\s+[0-9]{1,2})/i);
+      invoiceTileDueDate = dueMatch ? parseShortDateDay(dueMatch[1]) : null;
+    }
+  }
+
+  const targetInvId = paymentInvoiceId || emailInvoiceId || invoiceTileIdRef || invoiceDocs[0]?.invoiceId || null;
+  const matchedDoc =
+    invoiceDocs.find((d) => targetInvId && d.invoiceId.toLowerCase() === targetInvId.toLowerCase()) ||
+    invoiceDocs[0] ||
+    null;
+
+  const billedAmount = matchedDoc ? matchedDoc.amount : invoiceTileAmount;
+  const billedSource = matchedDoc ? `${matchedDoc.source} (Vault)` : (invoiceTile ? (invoiceTile.title || "Invoice Tab") : null);
+  const dueDate = matchedDoc?.dueDate || invoiceTileDueDate || null;
+  const invLabel = targetInvId ? `Invoice ${targetInvId}` : "this invoice";
+
+  const sources = [];
+  if (billedAmount !== null && billedAmount !== undefined) {
+    sources.push({ role: "invoice", source: billedSource, amount: billedAmount });
+  }
+  if (emailAgreedAmount !== null && emailAgreedAmount !== undefined) {
+    sources.push({ role: "email", source: emailTile.title || "Email Thread", amount: emailAgreedAmount });
+  }
+  if (paymentAmount !== null && paymentAmount !== undefined) {
+    sources.push({ role: "payment", source: paymentTile.title || "Payment Page", amount: paymentAmount });
+  }
+
+  if (sources.length < 2) return null;
+
+  const uniqueAmounts = new Set(sources.map((s) => s.amount));
+  if (uniqueAmounts.size < 2) return null;
+
+  const agreedOrBilled = emailAgreedAmount !== null ? emailAgreedAmount : billedAmount;
+  const pendingAmount = paymentAmount !== null && agreedOrBilled !== null ? agreedOrBilled - paymentAmount : 0;
+  const daysLate =
+    dueDate && paymentDate && paymentDate.ts > dueDate.ts
+      ? Math.round((paymentDate.ts - dueDate.ts) / (24 * 60 * 60 * 1000))
+      : 0;
+
+  const fmt = (n) => `₹${Number(n).toLocaleString("en-IN")}`;
+  const dateClause = paymentDate ? ` on ${paymentDate.label}` : "";
+  const draftText =
+    pendingAmount > 0
+      ? `Hi, thanks for the payment of ${fmt(paymentAmount)}${dateClause}. As agreed, the total for ${invLabel} was ${fmt(agreedOrBilled)}, so ${fmt(pendingAmount)} is still pending. Could you confirm when it will be sent?`
+      : `Hi, could you confirm the final amount for ${invLabel}? Our records show a mismatch between the invoice (${fmt(billedAmount)}) and email (${fmt(agreedOrBilled)}).`;
+
+  const replyInput = emailTile
+    ? (emailTile.inputs || []).find((i) =>
+        /reply|message|body|compose|draft|response/i.test(`${i.label || ""} ${i.name || ""} ${i.id || ""}`) ||
+        String(i.type || "").toLowerCase() === "textarea"
+      )
+    : null;
+  const sendBtn = emailTile
+    ? (emailTile.actions || []).find((a) => /\b(send|reply|draft)\b/i.test(a.text || "") && !DANGEROUS_ACTION_RE.test(a.text || ""))
+    : null;
+
+  const goalStr = String(goal || "");
+
+  // Mode C (Optional 4th Tab Upgrade): Fill Client Payments Tracker row
+  if (trackerTile && /\b(tracker|spreadsheet|update\s*record|fill\s*row|log\s*balance)\b/i.test(goalStr)) {
+    const fields = [];
+    for (const inp of trackerTile.inputs || []) {
+      const lbl = `${inp.label || ""} ${inp.name || ""}`;
+      if (/pending|balance|owed|due/i.test(lbl) && pendingAmount > 0) {
+        fields.push({ id: inp.id, label: inp.label || "Pending Balance", value: fmt(pendingAmount), source: invLabel });
+      } else if (/agreed/i.test(lbl) && agreedOrBilled) {
+        fields.push({ id: inp.id, label: inp.label || "Agreed Amount", value: fmt(agreedOrBilled), source: emailTile?.title || "Email Thread" });
+      } else if (/status/i.test(lbl)) {
+        const statusVal = daysLate > 0 ? `Partial (${daysLate}d late)` : "Partial Payment";
+        fields.push({ id: inp.id, label: inp.label || "Status", value: statusVal, source: paymentTile?.title || "Payment Page" });
+      }
+    }
+    if (fields.length > 0) {
+      return {
+        summary: `Update ${trackerTile.title || "Client Tracker"} for ${invLabel}: ${fmt(pendingAmount)} pending${daysLate > 0 ? `, ${daysLate} days late` : ""}.`,
+        type: "autofill",
+        message: sanitizeOutputText(`Fill ${invLabel} balance (${fmt(pendingAmount)} pending) into tracker?`),
+        actionLabel: `Update ${fields.length} Field${fields.length > 1 ? "s" : ""}`,
+        payload: {
+          tileId: trackerTile.tileId,
+          fields,
+          sources: sources.map((s) => s.source)
+        },
+        activityLogEntry: {
+          timestamp: new Date().toISOString(),
+          engine: "rules",
+          action: "tracker_reconcile_autofill",
+          sources: sources.map((s) => s.source),
+          details: `Prepared ${fields.length} reconciled tracker fields for ${invLabel}`
+        }
+      };
+    }
+  }
+
+  // Mode B (Beat 3): Goal explicitly asks to draft a follow-up reply in the email tab
+  if (emailTile && replyInput && /\b(draft|follow[\s-]*up|reply|write\s*email|ask\s*for\s*balance)\b/i.test(goalStr)) {
+    return {
+      summary: `Drafted polite follow-up for ${invLabel} requesting the ${fmt(pendingAmount)} balance (nothing sent).`,
+      type: "assisted_action",
+      message: sanitizeOutputText(`Draft follow-up asking for ${fmt(pendingAmount)} balance on ${invLabel}?`),
+      actionLabel: "Fill Draft Reply",
+      payload: {
+        tileId: emailTile.tileId,
+        inputId: replyInput.id,
+        value: draftText,
+        submitTargetId: sendBtn ? sendBtn.id : null,
+        requiresApproval: true
+      },
+      activityLogEntry: {
+        timestamp: new Date().toISOString(),
+        engine: "rules",
+        action: "assisted_draft_proposed",
+        sources: sources.map((s) => s.source),
+        details: `Proposed follow-up draft for ${invLabel} (${fmt(pendingAmount)} pending) — awaiting approval`
+      }
+    };
+  }
+
+  // Mode A (Beat 2): 3-Way Reconciliation Conflict Alert naming ALL sources + late payment + draft preview
+  const parts = [];
+  if (billedAmount !== null && billedAmount !== undefined) parts.push(`${invLabel} says ${fmt(billedAmount)} (${billedSource})`);
+  if (emailAgreedAmount !== null && emailAgreedAmount !== undefined) parts.push(`Email agrees on ${fmt(emailAgreedAmount)}`);
+  if (paymentAmount !== null && paymentAmount !== undefined) parts.push(`Payment shows ${fmt(paymentAmount)} received`);
+  const lateNote = daysLate > 0 ? ` Payment arrived ${daysLate} day${daysLate > 1 ? "s" : ""} after the due date.` : "";
+  const pendingNote = pendingAmount > 0 ? ` You are still owed ${fmt(pendingAmount)}.` : "";
+
+  const voiceMsg =
+    pendingAmount > 0
+      ? `${invLabel}: ${fmt(billedAmount || agreedOrBilled)} billed, ${fmt(agreedOrBilled)} agreed, ${fmt(paymentAmount)} paid. ${fmt(pendingAmount)} pending.`
+      : `${invLabel} amounts disagree across ${sources.length} sources. Review before closing.`;
+
+  return {
+    summary: `${parts.join(". ")}.${pendingNote}${lateNote}`,
+    type: "conflict",
+    message: sanitizeOutputText(voiceMsg),
+    actionLabel: replyInput ? "Draft Follow-Up" : "Review Mismatch",
+    payload: {
+      tileId: (paymentTile || emailTile || invoiceTile).tileId,
+      conflictType: "invoice_reconciliation",
+      invoiceId: targetInvId,
+      sources,
+      billedAmount,
+      agreedAmount: agreedOrBilled,
+      receivedAmount: paymentAmount,
+      pendingAmount,
+      daysLate,
+      dueDate: dueDate ? dueDate.label : null,
+      paymentDate: paymentDate ? paymentDate.label : null,
+      draftAction: replyInput
+        ? {
+            tileId: emailTile.tileId,
+            inputId: replyInput.id,
+            value: draftText,
+            submitTargetId: sendBtn ? sendBtn.id : null
+          }
+        : null
+    },
+    activityLogEntry: {
+      timestamp: new Date().toISOString(),
+      engine: "rules",
+      action: "invoice_reconciliation_conflict",
+      sources: sources.map((s) => s.source),
+      details: `${invLabel}: billed ${fmt(billedAmount)}, agreed ${fmt(agreedOrBilled)}, received ${fmt(paymentAmount)} (pending ${fmt(pendingAmount)}${daysLate > 0 ? `, ${daysLate}d late` : ""})`
+    }
+  };
+}
+
 function runDeterministicConflictRules(goal = "", tiles = [], facts = [], docSnippets = []) {
+  // -1. 3-Way Freelancer Invoice / Email / Payment Reconciliation
+  const invoiceReconcile = runInvoiceReconciliationRule(goal, tiles, docSnippets);
+  if (invoiceReconcile) return invoiceReconcile;
+
   // 0. Job / Scholarship Eligibility Check (CGPA cutoff + Years of Experience vs Vault Resume/Marksheet)
   const cgpaFact = facts.find((f) => f.key === "cgpa");
   const hasStudentProfile = facts.some((f) => ["usn", "college", "cgpa"].includes(f.key));
@@ -1072,7 +1357,7 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
 
   const facts = approvedDocsOnly ? factStore.getAllFacts() : [];
   const docSnippets = approvedDocsOnly
-    ? factStore.getAllFilesSummary().slice(0, 6).map((f) => ({
+    ? factStore.getAllFilesSummary().slice(0, 20).map((f) => ({
         source: f.name,
         text: stripHtmlAndInjection(f.excerpt || f.snippet || "", 900)
       }))

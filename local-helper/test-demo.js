@@ -481,6 +481,88 @@ async function runAll() {
     return "http-400";
   });
 
+  // ---- F. USE CASE 4: 3-WAY FREELANCER PAYMENT RECONCILIATION ----
+  const u4Tiles = [
+    {
+      tileId: "t_u4_email",
+      url: "http://127.0.0.1:4320/email-thread.html",
+      title: "Inbox — Re: Logo Project (Invoice #1042)",
+      text: "Freelancer: Invoice for the logo project (Invoice #1042) is 40,000. Client: Can we do 35,000 since it's a repeat order? Freelancer: Okay, 35,000 works.",
+      inputs: [{ id: "mc-in-0", type: "textarea", name: "reply", label: "Reply to Rao Studios", value: "" }],
+      actions: [{ id: "mc-act-0", tag: "button", text: "Send Reply" }]
+    },
+    {
+      tileId: "t_u4_inv",
+      url: "http://127.0.0.1:4310/docs/view?name=Invoice_1042_Rao_Studios.pdf",
+      title: "Invoice #1042 — Rao Studios",
+      text: "INVOICE #1042 Client: Rao Studios Amount Due: Rs. 40,000 Due Date: 10 Nov",
+      inputs: []
+    },
+    {
+      tileId: "t_u4_pay",
+      url: "http://127.0.0.1:4320/bank-credits.html",
+      title: "Business Bank — Recent Credits",
+      text: "Received from Rao Studios: ₹30,000 on 12 Nov, reference Inv 1042.",
+      inputs: []
+    }
+  ];
+
+  await runTest("U4A", async () => {
+    const { data } = await callApi("/analyze", {
+      goal: "Did this client pay, and was it the right amount?",
+      approvedDocsOnly: true,
+      tiles: u4Tiles
+    });
+    assertAnalyzeSchema(data);
+    assert.strictEqual(data.type, "conflict", `Expected conflict, got ${data.type}`);
+    assert.strictEqual(data.payload.conflictType, "invoice_reconciliation");
+    assert.strictEqual(data.payload.pendingAmount, 5000, `Expected pendingAmount 5000, got ${data.payload.pendingAmount}`);
+    assert.strictEqual(data.payload.daysLate, 2, `Expected 2 daysLate, got ${data.payload.daysLate}`);
+    assert.strictEqual((data.payload.sources || []).length, 3, "Must cite all 3 sources");
+    return data.activityLogEntry?.engine;
+  });
+
+  await runTest("U4B", async () => {
+    const { data } = await callApi("/analyze", {
+      goal: "Draft a follow-up asking for the 5,000 balance",
+      approvedDocsOnly: true,
+      tiles: u4Tiles
+    });
+    assertAnalyzeSchema(data);
+    assert.strictEqual(data.type, "assisted_action", `Expected assisted_action, got ${data.type}`);
+    assert.strictEqual(data.payload.tileId, "t_u4_email");
+    assert.strictEqual(data.payload.inputId, "mc-in-0");
+    assert.ok(String(data.payload.value || "").includes("5,000"), "Draft must mention ₹5,000 pending");
+    assert.ok(String(data.payload.value || "").includes("1042"), "Draft must mention Invoice 1042");
+    return data.activityLogEntry?.engine;
+  });
+
+  await runTest("U4C", async () => {
+    const { data } = await callApi("/analyze", {
+      goal: "Update tracker with the pending balance",
+      approvedDocsOnly: true,
+      tiles: [
+        ...u4Tiles,
+        {
+          tileId: "t_u4_tracker",
+          url: "http://127.0.0.1:4320/client-tracker.html",
+          title: "Client Payments Tracker",
+          text: "Reconciliation Record Invoice #1042 Rao Studios",
+          inputs: [
+            { id: "mc-in-0", type: "text", name: "agreedAmount", label: "Agreed Amount", value: "" },
+            { id: "mc-in-1", type: "text", name: "pendingBalance", label: "Pending Balance", value: "" },
+            { id: "mc-in-2", type: "text", name: "status", label: "Payment Status", value: "" }
+          ]
+        }
+      ]
+    });
+    assertAnalyzeSchema(data);
+    assert.strictEqual(data.type, "autofill", `Expected autofill for tracker, got ${data.type}`);
+    assert.strictEqual(data.payload.tileId, "t_u4_tracker");
+    assert.strictEqual(data.payload.fields.length, 3);
+    return data.activityLogEntry?.engine;
+  });
+
   // Print exact required table: TEST | PASS/FAIL | engine | ms
   console.log("| TEST | PASS/FAIL | engine | ms |");
   console.log("| :--- | :---: | :--- | ---: |");
