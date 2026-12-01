@@ -13,6 +13,35 @@ chrome.action.onClicked.addListener(async () => {
 const activeTiles = new Map();
 let activePort = null;
 let snapshotDebounceTimer = null;
+let voiceAlertsEnabled = true;
+
+async function ensureOffscreenAudio() {
+  if (!chrome.offscreen) return false;
+  try {
+    const existing = await chrome.offscreen.hasDocument();
+    if (!existing) {
+      await chrome.offscreen.createDocument({
+        url: "offscreen.html",
+        reasons: ["AUDIO_PLAYBACK"],
+        justification: "Play ElevenLabs proactive voice alerts and transcribe mic input"
+      });
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function speakAlert(text) {
+  if (!voiceAlertsEnabled || !text) return { ok: false, reason: "muted" };
+  const ready = await ensureOffscreenAudio();
+  if (!ready) return { ok: false, reason: "offscreen_unavailable" };
+  return chrome.runtime.sendMessage({
+    target: "offscreen",
+    type: "OFFSCREEN_SPEAK",
+    text
+  }).catch(() => ({ ok: false }));
+}
 
 const PAYMENT_URL_RE = /(razorpay|stripe\.com|paytm|phonepe|billdesk|ccavenue|juspay|cashfree|\/checkout|\/payment|\/pay\b|\/upi\b|3dsecure|acs\.|netbanking)/i;
 
@@ -267,6 +296,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
       if (isPaymentUrl(changeInfo.url) && activePort) {
         try {
           activePort.postMessage({ type: "PAYMENT_DETECTED", tileId, url: changeInfo.url });
+          speakAlert("Payment page detected. Click Pay on Official Tab when you're ready.");
         } catch (_) {}
       }
     }
@@ -907,6 +937,37 @@ chrome.runtime.onConnect.addListener((port) => {
         }
       }
       port.postMessage({ type: "UPLOAD_RESULT", tileId: msg.tileId, ok });
+    }
+
+    // 15. ELEVENLABS VOICE ALERTS & MIC TRANSCRIPTION
+    if (msg.type === "SPEAK") {
+      const res = await speakAlert(msg.text);
+      port.postMessage({ type: "SPEAK_RESULT", ...res });
+    }
+
+    if (msg.type === "STOP_SPEAK") {
+      await chrome.runtime.sendMessage({ target: "offscreen", type: "OFFSCREEN_STOP" }).catch(() => {});
+    }
+
+    if (msg.type === "TOGGLE_VOICE") {
+      voiceAlertsEnabled = typeof msg.enabled === "boolean" ? msg.enabled : !voiceAlertsEnabled;
+      if (!voiceAlertsEnabled) {
+        await chrome.runtime.sendMessage({ target: "offscreen", type: "OFFSCREEN_STOP" }).catch(() => {});
+      }
+      port.postMessage({ type: "VOICE_STATE", enabled: voiceAlertsEnabled });
+    }
+
+    if (msg.type === "TRANSCRIBE_AUDIO") {
+      const ready = await ensureOffscreenAudio();
+      const res = ready
+        ? await chrome.runtime.sendMessage({
+            target: "offscreen",
+            type: "OFFSCREEN_TRANSCRIBE",
+            base64Audio: msg.base64Audio,
+            mimeType: msg.mimeType
+          }).catch(() => ({ ok: false }))
+        : { ok: false, reason: "offscreen_unavailable" };
+      port.postMessage({ type: "TRANSCRIBE_RESULT", ...res });
     }
   });
 
