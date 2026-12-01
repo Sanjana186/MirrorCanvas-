@@ -1083,7 +1083,10 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
   if (deterministicConflict) return deterministicConflict;
 
   const deterministicFill = runDeterministicAutofillRules(safeTiles, facts);
-  if (deterministicFill) return deterministicFill;
+  const isFillGoal = /\b(fill|form|apply|autofill|register)\b/i.test(goal);
+  if (deterministicFill && (safeTiles.length < 2 || isFillGoal)) {
+    return deterministicFill;
+  }
 
   // STAGE 2: Mock AI mode if toggled on or no keys configured
   if (isMockMode()) {
@@ -1150,6 +1153,7 @@ ${JSON.stringify(safeTiles)}
   try {
     const { data, fromCache, engine } = await callGeminiJson(systemInstruction, userPrompt, cacheKey);
     const validated = validateGeminiResponse(data, safeTiles, facts, docSnippets);
+    if (validated.type === "none" && deterministicFill) return deterministicFill;
 
     return {
       ...validated,
