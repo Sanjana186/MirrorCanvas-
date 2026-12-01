@@ -468,11 +468,17 @@ body {
   background: rgba(254, 226, 226, 0.78);
 }
 
-.shelf-toggle-btn.active {
+.shelf-toggle-btn.active,
+.voice-toggle-btn.active {
   background: rgba(255, 255, 255, 0.84);
   color: var(--slate-ink);
   border-color: #ffffff;
   box-shadow: var(--shadow-glass);
+}
+
+.voice-toggle-btn.muted {
+  opacity: 0.68;
+  color: var(--slate-subtle);
 }
 
 .toggle-badge {
