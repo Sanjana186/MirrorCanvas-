@@ -232,10 +232,14 @@ async function restoreSpatialViewport(tile) {
   if (!tile || !tile.isAttached || !tile.nativeJumped) return;
   tile.nativeJumped = false;
   try {
-    await sendCdp(tile.tabId, "Emulation.setUserAgentOverride", {
-      userAgent: tile.mode === "desktop" ? DESKTOP_UA : MOBILE_UA,
-      platform: tile.mode === "desktop" ? "Win32" : "Linux armv8l"
-    });
+    if (tile.mode === "desktop") {
+      await sendCdp(tile.tabId, "Emulation.setUserAgentOverride", { userAgent: "" });
+    } else {
+      await sendCdp(tile.tabId, "Emulation.setUserAgentOverride", {
+        userAgent: MOBILE_UA,
+        platform: "Linux armv8l"
+      });
+    }
     await sendCdp(tile.tabId, "Emulation.setDeviceMetricsOverride", {
       width: tile.width,
       height: tile.height,
@@ -440,10 +444,13 @@ chrome.runtime.onConnect.addListener((port) => {
         `
       }).catch(() => {});
 
-      await sendCdp(tabId, "Emulation.setUserAgentOverride", {
-        userAgent: mode === "desktop" ? DESKTOP_UA : MOBILE_UA,
-        platform: mode === "desktop" ? "Win32" : "Linux armv8l"
-      });
+      // In desktop mode, keep Chrome's authentic native User-Agent & Client Hints (prevents Akamai/EdgeSuite bot blocks)
+      if (mode !== "desktop") {
+        await sendCdp(tabId, "Emulation.setUserAgentOverride", {
+          userAgent: MOBILE_UA,
+          platform: "Linux armv8l"
+        });
+      }
 
       await sendCdp(tabId, "Emulation.setDeviceMetricsOverride", {
         width,
@@ -525,10 +532,14 @@ chrome.runtime.onConnect.addListener((port) => {
         tile.nativeJumped = false;
 
         try {
-          await sendCdp(tile.tabId, "Emulation.setUserAgentOverride", {
-            userAgent: mode === "desktop" ? DESKTOP_UA : MOBILE_UA,
-            platform: mode === "desktop" ? "Win32" : "Linux armv8l"
-          });
+          if (mode === "desktop") {
+            await sendCdp(tile.tabId, "Emulation.setUserAgentOverride", { userAgent: "" });
+          } else {
+            await sendCdp(tile.tabId, "Emulation.setUserAgentOverride", {
+              userAgent: MOBILE_UA,
+              platform: "Linux armv8l"
+            });
+          }
 
           await sendCdp(tile.tabId, "Emulation.setDeviceMetricsOverride", {
             width,
