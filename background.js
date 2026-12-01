@@ -188,9 +188,14 @@ async function fillFieldOnTile(tile, fieldId, value) {
       el.scrollIntoView({ block: 'center', behavior: 'instant' });
       el.focus();
       if (el.isContentEditable) {
-        el.innerText = ${JSON.stringify(String(value ?? ""))};
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: ${JSON.stringify(String(value ?? ""))} }));
-        return { ok: true, usedNative: true };
+        try {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } catch (_) {}
+        return { ok: true, useInsertText: true };
       }
       const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const desc = Object.getOwnPropertyDescriptor(proto, 'value');
@@ -201,10 +206,15 @@ async function fillFieldOnTile(tile, fieldId, value) {
       }
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
-      return { ok: true };
+      return { ok: true, useInsertText: false };
     })()`
   });
-  return Boolean(prep && prep.result && prep.result.value && prep.result.value.ok);
+  const res = prep && prep.result ? prep.result.value : null;
+  if (!res || !res.ok) return false;
+  if (res.useInsertText) {
+    await sendCdp(tile.tabId, "Input.insertText", { text: String(value ?? "") });
+  }
+  return true;
 }
 
 async function clickTaggedElementOnTile(tile, targetId) {
@@ -880,15 +890,24 @@ chrome.runtime.onConnect.addListener((port) => {
     // 13. 1-2 STEP USER-APPROVED ASSISTED ACTION (e.g. ChatGPT prompt or post-login search)
     if (msg.type === "ASSISTED_ACTION") {
       const tile = activeTiles.get(msg.tileId);
+      const actionText = msg.text !== undefined ? msg.text : msg.value;
       let ok = false;
       if (tile && tile.isAttached) {
-        if (msg.inputId && msg.text !== undefined) {
-          ok = await fillFieldOnTile(tile, msg.inputId, msg.text);
+        if (msg.inputId && actionText !== undefined) {
+          ok = await fillFieldOnTile(tile, msg.inputId, actionText);
         }
         if (msg.submitTargetId) {
-          await new Promise((r) => setTimeout(r, 150));
+          await new Promise((r) => setTimeout(r, 250));
           ok = (await clickTaggedElementOnTile(tile, msg.submitTargetId)) || ok;
         }
+        setTimeout(() => {
+          sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 70 }).then((res) => {
+            if (res && res.data) {
+              tile.lastFrameAt = Date.now();
+              port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
+            }
+          }).catch(() => {});
+        }, 350);
         scheduleSnapshot(1500, false);
       }
       port.postMessage({ type: "ASSISTED_ACTION_RESULT", tileId: msg.tileId, ok });

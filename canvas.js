@@ -2108,7 +2108,38 @@ if (deviceFileInput) {
 let analyzeSeq = 0;
 
 async function analyzeTilesSnapshot(snapshotTiles) {
-  if (!Array.isArray(snapshotTiles) || snapshotTiles.length === 0) return;
+  if (!Array.isArray(snapshotTiles)) snapshotTiles = [];
+  const mergedTiles = [...snapshotTiles];
+
+  // Include any open local Vault document tiles so Gemini reads the exact doc open beside ChatGPT
+  for (const [tId, tile] of tiles.entries()) {
+    if (!tile.isLocalDoc) continue;
+    if (mergedTiles.some((t) => t.tileId === tId)) continue;
+    let docName = "Vault Document";
+    try {
+      const u = new URL(tile.url);
+      docName = u.searchParams.get("name") || docName;
+    } catch (_) {}
+    let docText = "";
+    try {
+      const r = await fetch(`${HELPER_BASE_URL}/docs/search?q=${encodeURIComponent(docName)}`);
+      if (r.ok) {
+        const d = await r.json();
+        const match = (d.files || []).find((f) => f.name === docName) || (d.files || [])[0];
+        if (match) docText = match.snippet || "";
+      }
+    } catch (_) {}
+    mergedTiles.push({
+      tileId: tId,
+      url: tile.url,
+      title: `Vault Doc: ${docName}`,
+      text: docText,
+      inputs: [],
+      actions: []
+    });
+  }
+
+  if (mergedTiles.length === 0) return;
   const seq = ++analyzeSeq;
 
   try {
@@ -2117,7 +2148,7 @@ async function analyzeTilesSnapshot(snapshotTiles) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         goal: currentGoal,
-        tiles: snapshotTiles,
+        tiles: mergedTiles,
         approvedDocsOnly: true
       })
     });
