@@ -13,21 +13,59 @@ const {
   isMockMode,
   taskContextStore
 } = require("./gemini");
+const { ObservabilityStore } = require("./telemetry");
 
 const PORT = parseInt(process.env.PORT || "4310", 10);
 const SAFE_FOLDER_PATH = (process.env.SAFE_FOLDER_PATH || "").trim() || undefined;
 
 const app = express();
+const telemetry = new ObservabilityStore();
 
 // Allow Chrome extension origins & localhost UI
 app.use(
   cors({
     origin: true,
     methods: ["GET", "POST", "OPTIONS"],
-    allowedHeaders: ["Content-Type"]
+    allowedHeaders: ["Content-Type", "X-MC-Client-Id"]
   })
 );
 app.use(express.json({ limit: "6mb" }));
+
+// Real-time observability middleware (records every real application HTTP request)
+app.use((req, res, next) => {
+  if (req.method === "OPTIONS" || req.path.startsWith("/telemetry") || req.path === "/observability") {
+    return next();
+  }
+  const startNs = process.hrtime.bigint();
+  const clientId = String(req.headers["x-mc-client-id"] || req.ip || "local-client").trim();
+  const userAgent = String(req.headers["user-agent"] || "");
+
+  res.on("finish", () => {
+    const durationMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+    const isError = res.statusCode >= 400;
+    let detail = "";
+    if (req.path === "/analyze" && req.body?.goal) {
+      detail = `Goal: ${String(req.body.goal).slice(0, 80)}`;
+    } else if (req.path === "/docs/search" && req.query?.q) {
+      detail = `Query: ${String(req.query.q).slice(0, 60)}`;
+    } else if (isError) {
+      detail = `HTTP ${res.statusCode}`;
+    }
+    telemetry.record({
+      kind: "http",
+      route: req.path,
+      method: req.method,
+      status: res.statusCode,
+      durationMs,
+      isError,
+      clientId,
+      userAgent,
+      detail
+    });
+  });
+
+  next();
+});
 
 const fileStore = new SafeFolderStore(SAFE_FOLDER_PATH);
 const activityLog = [];
@@ -382,6 +420,55 @@ app.get("/docs/view", async (req, res) => {
     setPage(1);
   </script>
 </body></html>`);
+});
+
+// ============================================================================
+// REAL-TIME APPLICATION OBSERVABILITY DASHBOARD & TELEMETRY ENDPOINTS
+// ============================================================================
+app.get("/observability", (_req, res) => {
+  res.sendFile(path.join(__dirname, "observability.html"));
+});
+
+app.get("/telemetry/metrics", (_req, res) => {
+  res.json(telemetry.getMetricsSnapshot());
+});
+
+app.get("/telemetry/stream", (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  telemetry.addSseClient(res);
+  req.on("close", () => {
+    telemetry.removeSseClient(res);
+  });
+});
+
+app.post("/telemetry/event", (req, res) => {
+  const { action = "ui_action", detail = "", ok = true, durationMs = 0, status } = req.body || {};
+  const clientId = String(req.headers["x-mc-client-id"] || req.body?.clientId || req.ip || "local-client").trim();
+  const userAgent = String(req.headers["user-agent"] || "");
+  const isError = ok === false || Number(status) >= 400;
+  const entry = telemetry.record({
+    kind: "ui_action",
+    route: `/${String(action).replace(/^\/+/, "")}`,
+    method: "UI",
+    status: Number(status) || (isError ? 500 : 200),
+    durationMs: Number(durationMs) || 0,
+    isError,
+    clientId,
+    userAgent,
+    detail: String(detail || "").slice(0, 200)
+  });
+  res.json({ ok: true, id: entry.id });
+});
+
+app.post("/telemetry/heartbeat", (req, res) => {
+  const clientId = String(req.headers["x-mc-client-id"] || req.body?.clientId || req.ip || "local-client").trim();
+  const userAgent = String(req.headers["user-agent"] || "");
+  telemetry.touchClient(clientId, { userAgent, action: "heartbeat" });
+  res.json({ ok: true });
 });
 
 async function start() {
