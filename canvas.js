@@ -1,4 +1,62 @@
 const HELPER_BASE_URL = "http://127.0.0.1:4310";
+const MC_CLIENT_ID = (() => {
+  try {
+    let id = sessionStorage.getItem("mc_client_id");
+    if (!id) {
+      id = `mc-${Math.random().toString(36).slice(2, 8)}`;
+      sessionStorage.setItem("mc_client_id", id);
+    }
+    return id;
+  } catch (_) {
+    return `mc-${Math.random().toString(36).slice(2, 8)}`;
+  }
+})();
+
+function reportTelemetryEvent(action, detail = "", ok = true, durationMs = 0) {
+  try {
+    fetch(`${HELPER_BASE_URL}/telemetry/event`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-MC-Client-Id": MC_CLIENT_ID
+      },
+      body: JSON.stringify({ action, detail, ok, durationMs })
+    }).catch(() => {});
+  } catch (_) {}
+}
+
+// Attach X-MC-Client-Id to every local-helper fetch so one browser tab isn't double-counted as both 127.0.0.1 and mc-xxxxxx
+if (typeof window !== "undefined" && typeof window.fetch === "function") {
+  const _origFetch = window.fetch.bind(window);
+  window.fetch = (input, init = {}) => {
+    try {
+      const urlStr = typeof input === "string" ? input : input?.url || "";
+      if (urlStr.startsWith(HELPER_BASE_URL)) {
+        const headers = new Headers(init.headers || (typeof input !== "string" && input?.headers) || {});
+        if (!headers.has("X-MC-Client-Id")) {
+          headers.set("X-MC-Client-Id", MC_CLIENT_ID);
+        }
+        return _origFetch(input, { ...init, headers });
+      }
+    } catch (_) {}
+    return _origFetch(input, init);
+  };
+}
+
+try {
+  setInterval(() => {
+    fetch(`${HELPER_BASE_URL}/telemetry/heartbeat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MC-Client-Id": MC_CLIENT_ID },
+      body: JSON.stringify({ clientId: MC_CLIENT_ID })
+    }).catch(() => {});
+  }, 30000);
+  fetch(`${HELPER_BASE_URL}/telemetry/heartbeat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-MC-Client-Id": MC_CLIENT_ID },
+    body: JSON.stringify({ clientId: MC_CLIENT_ID })
+  }).catch(() => {});
+} catch (_) {}
 const MOBILE_VIEWPORT = { width: 412, height: 600 };
 const DESKTOP_VIEWPORT = { width: 850, height: 620 };
 const WIDE_VIEWPORT = { width: 1024, height: 650 };
@@ -1408,6 +1466,7 @@ function spawnTile(url, mode = currentDefaultMode) {
   tiles.set(tileId, tile);
   tilesContainer.appendChild(tile.card);
   refreshTileIndices();
+  reportTelemetryEvent("tile_spawned", targetUrl, true);
 
   updateUIState();
   setFocusedTile(tileId);
@@ -3296,6 +3355,13 @@ function setChatSidebarOpen(open) {
 
 if (toggleChatBtn) {
   toggleChatBtn.onclick = () => setChatSidebarOpen(!chatOpen);
+}
+const openObservabilityBtn = document.getElementById("openObservabilityBtn");
+if (openObservabilityBtn) {
+  openObservabilityBtn.onclick = () => {
+    reportTelemetryEvent("observability_opened", "Opened real-time observability dashboard", true);
+    window.open(`${HELPER_BASE_URL}/observability`, "_blank", "noopener");
+  };
 }
 if (closeChatBtn) {
   closeChatBtn.onclick = () => setChatSidebarOpen(false);
