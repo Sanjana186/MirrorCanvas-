@@ -499,32 +499,40 @@ class TileInstance {
     if (!this.img || !this.img.complete || !this.img.naturalWidth || !this.img.naturalHeight) return;
     const nw = this.img.naturalWidth;
     const nh = this.img.naturalHeight;
-    this.ctx.clearRect(0, 0, this.width, this.height);
-    if (this.mode === "desktop") {
-      this.ctx.drawImage(this.img, 0, 0, this.width, this.height);
-    } else {
-      const targetAspect = this.width / this.height;
-      const frameAspect = nw / nh;
-      if (frameAspect > targetAspect * 1.05) {
+    const bw = this.canvas.width;
+    const bh = this.canvas.height;
+    this.ctx.imageSmoothingEnabled = true;
+    this.ctx.imageSmoothingQuality = "high";
+    this.ctx.clearRect(0, 0, bw, bh);
+    // Avoid blurry aspect-ratio stretching when frame dimensions differ slightly from backing store
+    const targetAspect = bw / Math.max(1, bh);
+    const frameAspect = nw / Math.max(1, nh);
+    if (Math.abs(frameAspect - targetAspect) > 0.08) {
+      if (frameAspect > targetAspect) {
         const sourceW = Math.round(nh * targetAspect);
-        this.ctx.drawImage(this.img, 0, 0, sourceW, nh, 0, 0, this.width, this.height);
+        this.ctx.drawImage(this.img, 0, 0, sourceW, nh, 0, 0, bw, bh);
       } else {
-        this.ctx.drawImage(this.img, 0, 0, this.width, this.height);
+        const sourceH = Math.round(nw / targetAspect);
+        this.ctx.drawImage(this.img, 0, 0, nw, sourceH, 0, 0, bw, bh);
       }
+    } else {
+      this.ctx.drawImage(this.img, 0, 0, bw, bh);
     }
   }
 
-  setSize(w, h, mode, { showLoader = true, manual = true } = {}) {
-    const targetMode = mode || (w > 550 ? "desktop" : "mobile");
-    const headerH = this.header ? this.header.offsetHeight || 96 : 96;
+  setSize(w, h, mode, { showLoader = true, manual = true, explicitModeSwitch = false } = {}) {
+    const targetMode = mode || this.mode || (w > 550 ? "desktop" : "mobile");
+    const headerH = this.header ? this.header.offsetHeight || 42 : 42;
+    this.dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
 
     // Avoid wiping <canvas> bitmap or firing redundant SET_VIEWPORT on minor UI banner/tray height shifts
     if (
       this.hasInitialSize &&
       !manual &&
+      !explicitModeSwitch &&
       this.mode === targetMode &&
-      Math.abs(this.width - w) <= 2 &&
-      Math.abs(this.height - h) <= 36
+      Math.abs(this.width - w) <= 4 &&
+      Math.abs(this.height - h) <= 12
     ) {
       this.card.style.height = `${this.height + headerH}px`;
       return;
@@ -551,9 +559,14 @@ class TileInstance {
       if (this.btnDesktop) this.btnDesktop.classList.remove("active");
     }
 
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w;
-      this.canvas.height = h;
+    // Physical HiDPI backing store (eliminates blurry upscaled text on 125%-200% displays!)
+    const backingW = Math.round(w * this.dpr);
+    const backingH = Math.round(h * this.dpr);
+    this.canvas.style.width = `${w}px`;
+    this.canvas.style.height = `${h}px`;
+    if (this.canvas.width !== backingW || this.canvas.height !== backingH) {
+      this.canvas.width = backingW;
+      this.canvas.height = backingH;
       this.drawCurrentImage();
     }
 
@@ -569,15 +582,17 @@ class TileInstance {
       tileId: this.id,
       width: w,
       height: h,
-      mode: targetMode
+      dpr: this.dpr,
+      mode: targetMode,
+      explicitModeSwitch: Boolean(explicitModeSwitch)
     });
   }
 
   toggleMode() {
     if (this.mode === "desktop") {
-      this.setSize(MOBILE_VIEWPORT.width, MOBILE_VIEWPORT.height, "mobile");
+      this.setSize(MOBILE_VIEWPORT.width, MOBILE_VIEWPORT.height, "mobile", { explicitModeSwitch: true });
     } else {
-      this.setSize(DESKTOP_VIEWPORT.width, DESKTOP_VIEWPORT.height, "desktop");
+      this.setSize(DESKTOP_VIEWPORT.width, DESKTOP_VIEWPORT.height, "desktop", { explicitModeSwitch: true });
     }
   }
 
@@ -587,32 +602,32 @@ class TileInstance {
       setFocusedTile(this.id);
     });
 
-    // View Switch Buttons
+    // View Switch Buttons (explicit user mode switches)
     this.btnPhone.onclick = (e) => {
       e.stopPropagation();
       if (this.mode !== "mobile") {
-        this.setSize(MOBILE_VIEWPORT.width, MOBILE_VIEWPORT.height, "mobile");
+        this.setSize(MOBILE_VIEWPORT.width, MOBILE_VIEWPORT.height, "mobile", { explicitModeSwitch: true });
       }
     };
     this.btnDesktop.onclick = (e) => {
       e.stopPropagation();
       if (this.mode !== "desktop") {
-        this.setSize(DESKTOP_VIEWPORT.width, DESKTOP_VIEWPORT.height, "desktop");
+        this.setSize(DESKTOP_VIEWPORT.width, DESKTOP_VIEWPORT.height, "desktop", { explicitModeSwitch: true });
       }
     };
 
     // Quick Size Presets
     this.btnMobileSize.onclick = (e) => {
       e.stopPropagation();
-      this.setSize(MOBILE_VIEWPORT.width, MOBILE_VIEWPORT.height, "mobile");
+      this.setSize(MOBILE_VIEWPORT.width, MOBILE_VIEWPORT.height, "mobile", { explicitModeSwitch: this.mode !== "mobile" });
     };
     this.btnDesktopSize.onclick = (e) => {
       e.stopPropagation();
-      this.setSize(DESKTOP_VIEWPORT.width, DESKTOP_VIEWPORT.height, "desktop");
+      this.setSize(DESKTOP_VIEWPORT.width, DESKTOP_VIEWPORT.height, "desktop", { explicitModeSwitch: this.mode !== "desktop" });
     };
     this.btnWideSize.onclick = (e) => {
       e.stopPropagation();
-      this.setSize(WIDE_VIEWPORT.width, WIDE_VIEWPORT.height, "desktop");
+      this.setSize(WIDE_VIEWPORT.width, WIDE_VIEWPORT.height, "desktop", { explicitModeSwitch: this.mode !== "desktop" });
     };
 
     // Cut & Stamp (Pin live cropped region or key metric widget)
@@ -645,32 +660,46 @@ class TileInstance {
       destroyTile(this.id);
     };
 
-    // Click / Tap Relay
+    // 1:1 Pointer Lifecycle Relay (Hover, Click, Drag-Select, Dropdowns, Date Pickers — isolated per tile via setPointerCapture)
     let isPointerDown = false;
-    let startX = 0;
-    let startY = 0;
-    let wasDragging = false;
+    let lastMoveSentAt = 0;
 
-    this.canvas.addEventListener("click", (e) => {
-      this.canvas.focus({ preventScroll: true });
-      if (wasDragging) return;
+    const getPointerRatios = (e) => {
       const rect = this.canvas.getBoundingClientRect();
-      const ratioX = (e.clientX - rect.left) / rect.width;
-      const ratioY = (e.clientY - rect.top) / rect.height;
-      port.postMessage({ type: "CLICK", tileId: this.id, ratioX, ratioY });
-    });
+      return {
+        ratioX: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+        ratioY: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)))
+      };
+    };
 
-    // Touch Drag / Pointer Scroll
+    const getModifiers = (e) =>
+      (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+
+    const buttonName = (b) => (b === 2 ? "right" : b === 1 ? "middle" : "left");
+
+    this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
     this.canvas.addEventListener("pointerdown", (e) => {
+      this.canvas.focus({ preventScroll: true });
       isPointerDown = true;
-      wasDragging = false;
-      startX = e.clientX;
-      startY = e.clientY;
-      const rect = this.canvas.getBoundingClientRect();
-      const ratioX = (e.clientX - rect.left) / rect.width;
-      const ratioY = (e.clientY - rect.top) / rect.height;
+      try {
+        this.canvas.setPointerCapture(e.pointerId);
+      } catch (_) {}
+      const { ratioX, ratioY } = getPointerRatios(e);
 
-      if (this.mode !== "desktop") {
+      if (this.mode === "desktop") {
+        port.postMessage({
+          type: "POINTER_EVENT",
+          tileId: this.id,
+          pointerType: "mousePressed",
+          ratioX,
+          ratioY,
+          button: buttonName(e.button),
+          buttons: e.buttons || 1,
+          clickCount: Math.max(1, e.detail || 1),
+          modifiers: getModifiers(e)
+        });
+      } else {
         port.postMessage({
           type: "TOUCH_EVENT",
           tileId: this.id,
@@ -680,42 +709,68 @@ class TileInstance {
       }
     });
 
-    window.addEventListener("pointermove", (e) => {
-      if (!isPointerDown) return;
-      const dist = Math.hypot(e.clientX - startX, e.clientY - startY);
-      if (dist > 5) wasDragging = true;
-      if (this.mode === "desktop") return;
+    this.canvas.addEventListener("pointermove", (e) => {
+      const now = Date.now();
+      if (now - lastMoveSentAt < 36) return;
+      lastMoveSentAt = now;
+      const { ratioX, ratioY } = getPointerRatios(e);
 
-      const rect = this.canvas.getBoundingClientRect();
-      const ratioX = (e.clientX - rect.left) / rect.width;
-      const ratioY = (e.clientY - rect.top) / rect.height;
-
-      port.postMessage({
-        type: "TOUCH_EVENT",
-        tileId: this.id,
-        touchType: "touchMove",
-        touchPoints: [{ ratioX, ratioY }]
-      });
+      if (this.mode === "desktop") {
+        port.postMessage({
+          type: "POINTER_EVENT",
+          tileId: this.id,
+          pointerType: "mouseMoved",
+          ratioX,
+          ratioY,
+          buttons: isPointerDown ? e.buttons || 1 : 0,
+          modifiers: getModifiers(e)
+        });
+      } else if (isPointerDown) {
+        port.postMessage({
+          type: "TOUCH_EVENT",
+          tileId: this.id,
+          touchType: "touchMove",
+          touchPoints: [{ ratioX, ratioY }]
+        });
+      }
     });
 
-    window.addEventListener("pointerup", (e) => {
+    const handlePointerEnd = (e) => {
       if (!isPointerDown) return;
       isPointerDown = false;
-      if (this.mode === "desktop") return;
+      try {
+        if (this.canvas.hasPointerCapture(e.pointerId)) {
+          this.canvas.releasePointerCapture(e.pointerId);
+        }
+      } catch (_) {}
+      const { ratioX, ratioY } = getPointerRatios(e);
 
-      const rect = this.canvas.getBoundingClientRect();
-      const ratioX = (e.clientX - rect.left) / rect.width;
-      const ratioY = (e.clientY - rect.top) / rect.height;
+      if (this.mode === "desktop") {
+        port.postMessage({
+          type: "POINTER_EVENT",
+          tileId: this.id,
+          pointerType: "mouseReleased",
+          ratioX,
+          ratioY,
+          button: buttonName(e.button),
+          buttons: 0,
+          clickCount: Math.max(1, e.detail || 1),
+          modifiers: getModifiers(e)
+        });
+      } else {
+        port.postMessage({
+          type: "TOUCH_EVENT",
+          tileId: this.id,
+          touchType: "touchEnd",
+          touchPoints: [{ ratioX, ratioY }]
+        });
+      }
+    };
 
-      port.postMessage({
-        type: "TOUCH_EVENT",
-        tileId: this.id,
-        touchType: "touchEnd",
-        touchPoints: [{ ratioX, ratioY }]
-      });
-    });
+    this.canvas.addEventListener("pointerup", handlePointerEnd);
+    this.canvas.addEventListener("pointercancel", handlePointerEnd);
 
-    // Native Wheel Scroll Relay (32ms coalescing for zero-lag scrolling)
+    // Pixel-Normalized Wheel Scroll Relay (smooth on trackpads, mouse wheels, and nested scroll containers)
     let scrollTimer = null;
     let pendingDeltaX = 0;
     let pendingDeltaY = 0;
@@ -726,12 +781,14 @@ class TileInstance {
       "wheel",
       (e) => {
         e.preventDefault();
-        const rect = this.canvas.getBoundingClientRect();
-        lastWheelRatioX = (e.clientX - rect.left) / rect.width;
-        lastWheelRatioY = (e.clientY - rect.top) / rect.height;
+        e.stopPropagation();
+        const { ratioX, ratioY } = getPointerRatios(e);
+        lastWheelRatioX = ratioX;
+        lastWheelRatioY = ratioY;
 
-        pendingDeltaX += e.deltaX;
-        pendingDeltaY += e.deltaY;
+        const scale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? this.height : 1;
+        pendingDeltaX += e.deltaX * scale;
+        pendingDeltaY += e.deltaY * scale;
 
         if (!scrollTimer) {
           scrollTimer = setTimeout(() => {
@@ -746,22 +803,28 @@ class TileInstance {
             pendingDeltaX = 0;
             pendingDeltaY = 0;
             scrollTimer = null;
-          }, 32);
+          }, 28);
         }
       },
       { passive: false }
     );
 
-    // Keyboard Relay
+    // Full Keyboard Relay with CDP Modifiers (supports Ctrl+A/Z/X, Delete, Tab, Shift+Arrow, Escape, etc.)
     this.canvas.addEventListener("keydown", (e) => {
       if (["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(e.key)) return;
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "v" || e.key.toLowerCase() === "c")) return;
-      if (["Backspace", "Tab", " ", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
-        e.preventDefault();
-      }
+      const lowerKey = e.key.toLowerCase();
+      // Let browser native paste/copy event fire for Ctrl+V (handled by 'paste' listener -> INSERT_TEXT)
+      if ((e.ctrlKey || e.metaKey) && lowerKey === "v") return;
 
+      const modifiers = getModifiers(e);
+      const isControlShortcut = (e.ctrlKey || e.metaKey) && ["a", "z", "y", "x", "c"].includes(lowerKey);
+      const isNavKey = [
+        "Backspace", "Delete", "Tab", "Escape", "Enter", " ",
+        "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"
+      ].includes(e.key);
       const isPrintable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
-      if (isPrintable) {
+
+      if (isNavKey || isPrintable || isControlShortcut) {
         e.preventDefault();
       }
 
@@ -770,6 +833,7 @@ class TileInstance {
         tileId: this.id,
         key: e.key,
         code: e.code,
+        modifiers,
         text: isPrintable ? e.key : undefined,
         keyCode: e.keyCode
       });
@@ -785,36 +849,43 @@ class TileInstance {
     });
   }
 
-  // Draggable Window Header
+  // Non-Overlapping Header Drag-to-Reorder (keeps consistent spacing and never piles tiles on top of each other)
   initHeaderDrag() {
     let isDragging = false;
     let startX = 0;
-    let startY = 0;
 
     this.header.addEventListener("mousedown", (e) => {
-      // Don't drag tile window if clicking buttons or draggable snippet chips
       if (e.target.closest("button") || e.target.closest(".tile-drag-chip")) return;
       isDragging = true;
-      setFocusedTile(this.id);
-
       startX = e.clientX;
-      startY = e.clientY;
-
-      const style = window.getComputedStyle(this.card);
-      const transform = new WebKitCSSMatrix(style.transform);
-      const curTx = transform.m41;
-      const curTy = transform.m42;
+      setFocusedTile(this.id);
+      this.card.classList.add("reordering");
 
       const onMouseMove = (ev) => {
-        if (!isDragging) return;
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
-        this.card.style.position = "relative";
-        this.card.style.transform = `translate(${curTx + dx}px, ${curTy + dy}px)`;
+        if (!isDragging || !tilesContainer) return;
+        const siblings = Array.from(tilesContainer.children).filter(
+          (el) => el !== this.card && el.style.display !== "none"
+        );
+        for (const sib of siblings) {
+          const rect = sib.getBoundingClientRect();
+          const midX = rect.left + rect.width / 2;
+          if (ev.clientX < midX && this.card.compareDocumentPosition(sib) & Node.DOCUMENT_POSITION_PRECEDING) {
+            tilesContainer.insertBefore(this.card, sib);
+            refreshTileIndices();
+            renderTileRail();
+            break;
+          } else if (ev.clientX > midX && this.card.compareDocumentPosition(sib) & Node.DOCUMENT_POSITION_FOLLOWING) {
+            tilesContainer.insertBefore(this.card, sib.nextSibling);
+            refreshTileIndices();
+            renderTileRail();
+            break;
+          }
+        }
       };
 
       const onMouseUp = () => {
         isDragging = false;
+        this.card.classList.remove("reordering");
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", onMouseUp);
       };
@@ -824,7 +895,7 @@ class TileInstance {
     });
   }
 
-  // Freeform Corner Resizer
+  // Freeform Corner Resizer (with sensible min/max bounds & preserved viewport sync)
   initCornerResize() {
     let isResizing = false;
     let startW = 0;
@@ -845,8 +916,8 @@ class TileInstance {
 
       const onMouseMove = (ev) => {
         if (!isResizing) return;
-        const newW = Math.max(200, Math.min(1600, startW + (ev.clientX - startX)));
-        const newH = Math.max(340, Math.min(1000, startH + (ev.clientY - startY)));
+        const newW = Math.max(380, Math.min(1200, startW + (ev.clientX - startX)));
+        const newH = Math.max(380, Math.min(920, startH + (ev.clientY - startY)));
         this.card.style.width = `${newW}px`;
         this.card.style.height = `${newH}px`;
       };
@@ -857,12 +928,11 @@ class TileInstance {
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", onMouseUp);
 
-        // Notify service worker of new viewport dimensions
-        const headerH = this.header ? this.header.offsetHeight || 74 : 74;
-        const curW = this.card.offsetWidth;
-        const curH = this.card.offsetHeight - headerH; // exclude header
-        const newMode = curW > 600 ? "desktop" : "mobile";
-        this.setSize(curW, curH, newMode, { showLoader: false, manual: true });
+        const headerH = this.header ? this.header.offsetHeight || 42 : 42;
+        const curW = Math.max(380, Math.min(1200, this.card.offsetWidth));
+        const curH = Math.max(340, this.card.offsetHeight - headerH);
+        // Preserve current desktop/mobile mode on resize so user's form state is never reloaded
+        this.setSize(curW, curH, this.mode || "desktop", { showLoader: false, manual: true, explicitModeSwitch: false });
       };
 
       window.addEventListener("mousemove", onMouseMove);
@@ -1283,27 +1353,33 @@ function setFocusedTile(tileId) {
   }
 }
 
-// Dynamic Equal-Width Resizing: divides canvas width equally (100% / count) among visible tiles
+// Deliberate, bounded board layout:
+// - Sensible min/max tile widths (600-1160px desktop, 390-460px mobile)
+// - Preserves existing manually-resized tiles & positions when new tiles are opened
+// - Uses clean horizontal scrolling with consistent 16px gaps instead of overlapping or crushing tiles
 function layoutEqualWidths(forceResetManual = false) {
   if (!viewportStage) return;
   const visibleTiles = Array.from(tiles.values()).filter((t) => t.card.style.display !== "none");
   const count = visibleTiles.length;
   if (count === 0) return;
 
-  const gap = 12;
-  const stagePadX = 8; // 4px left + 4px right padding on .canvas-viewport
-  const stagePadY = 12; // 4px top + 4px bottom padding + breathing room
-  const availW = Math.max(300, viewportStage.clientWidth - stagePadX);
-  const availH = Math.max(400, viewportStage.clientHeight - stagePadY);
-  const equalW = Math.max(110, Math.floor((availW - gap * (count - 1)) / count));
+  const gap = 16;
+  const stagePadX = 20;
+  const stagePadY = 16;
+  const availW = Math.max(420, viewportStage.clientWidth - stagePadX);
+  const availH = Math.max(420, viewportStage.clientHeight - stagePadY);
+  const splitW = Math.floor((availW - gap * (count - 1)) / count);
 
   for (const tile of visibleTiles) {
     if (!forceResetManual && tile.manualResized) continue;
-    tile.manualResized = false;
-    const headerH = tile.header ? tile.header.offsetHeight || 74 : 74;
-    const canvasH = Math.max(320, availH - headerH);
-    const mode = equalW > 550 ? "desktop" : "mobile";
-    tile.setSize(equalW, canvasH, mode, { showLoader: false, manual: false });
+    if (forceResetManual) tile.manualResized = false;
+    const headerH = tile.header ? tile.header.offsetHeight || 42 : 42;
+    const canvasH = Math.max(380, Math.min(880, availH - headerH));
+    const tileMode = tile.mode || currentDefaultMode || "desktop";
+    const minW = tileMode === "desktop" ? 600 : 390;
+    const maxW = tileMode === "desktop" ? 1160 : 460;
+    const targetW = Math.min(maxW, Math.max(minW, splitW));
+    tile.setSize(targetW, canvasH, tileMode, { showLoader: false, manual: false, explicitModeSwitch: false });
   }
 }
 
@@ -1335,7 +1411,8 @@ function spawnTile(url, mode = currentDefaultMode) {
 
   updateUIState();
   setFocusedTile(tileId);
-  layoutEqualWidths(true);
+  // Preserve existing manually resized tiles & positions when opening a new tile!
+  layoutEqualWidths(false);
   tile.card.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "end" });
 
   if (!tile.isLocalDoc) {
@@ -1345,7 +1422,8 @@ function spawnTile(url, mode = currentDefaultMode) {
       url: targetUrl,
       mode: tile.mode || mode,
       width: tile.width,
-      height: tile.height
+      height: tile.height,
+      dpr: tile.dpr || Math.min(2, Math.max(1, window.devicePixelRatio || 1))
     });
   }
 
@@ -1380,7 +1458,7 @@ function destroyTile(tileId) {
       renderTileRail();
     }
   }
-  layoutEqualWidths(true);
+  layoutEqualWidths(false);
   evaluateProactiveCopilot();
 }
 
@@ -1694,26 +1772,10 @@ function paintOmniSuggestionsList(intentLabel, suggestions, goalText) {
 }
 
 function renderOmniSuggestions(goalRaw) {
-  const goal = (goalRaw || "").trim();
-  if (!goal || isLikelyUrl(goal)) {
-    clearTimeout(omniDebounceTimer);
-    hideOmniSuggestions();
-    return;
-  }
-
-  // Show instant fallback pills first, then upgrade with /intent-urls
-  const fallbackPlan = getMockOmniPlan(goal);
-  paintOmniSuggestionsList(fallbackPlan.intentLabel, fallbackPlan.suggestions, goal);
-
+  // Never auto-popup random site suggestions while typing natural-language goals or questions.
+  // URLs spawn directly via Enter / Add Tile; goals & questions open the Side Chatbot Partner!
   clearTimeout(omniDebounceTimer);
-  const seq = ++omniRequestSeq;
-  omniDebounceTimer = setTimeout(async () => {
-    const helperSites = await fetchIntentSites(goal);
-    if (seq !== omniRequestSeq || urlInput.value.trim() !== goal) return;
-    if (helperSites && helperSites.length > 0) {
-      paintOmniSuggestionsList(`Goal Plan: ${goal}`, helperSites, goal);
-    }
-  }, 240);
+  hideOmniSuggestions();
 }
 
 function openSitesForGoal(sites, goalText) {
@@ -2859,6 +2921,7 @@ function evaluateProactiveCopilot() {
       </div>
       <div class="banner-actions">
         ${approveBtnHtml}
+        <button type="button" class="banner-chat-btn" title="Continue discussing this in the Side Chat">💬 Discuss</button>
         <button type="button" class="banner-dismiss-btn">${ICONS.x}<span>Dismiss</span></button>
       </div>
     `;
@@ -2871,22 +2934,69 @@ function evaluateProactiveCopilot() {
         evaluateProactiveCopilot();
       };
     }
+    const discussBtn = el.querySelector(".banner-chat-btn");
+    if (discussBtn) {
+      discussBtn.onclick = () => {
+        if (typeof openChatWithPrompt === "function") {
+          openChatWithPrompt(`Let's discuss "${banner.title}" in detail and what I should do next.`);
+        }
+      };
+    }
     el.querySelector(".banner-dismiss-btn").onclick = () => {
       dismissedBanners.add(banner.id);
+      const tid = latestAnalysis?.activeTaskContext?.taskId;
+      if (tid) {
+        fetch(`${HELPER_BASE_URL}/task/feedback`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ taskId: tid, kind: "dismiss_action", actionTitle: banner.title, actionKind: "finding" })
+        }).catch(() => {});
+      }
       evaluateProactiveCopilot();
     };
 
     copilotBanners.appendChild(el);
   }
+  syncSuggestionsMinimizeUI(banners.length);
   syncCopilotDockVisibility();
 }
 
-// Horizontal wheel panning when scrolling over the frosted canvas backdrop (outside live <canvas> viewports)
+let suggestionsMinimized = false;
+const toggleSuggestionsBtn = document.getElementById("toggleSuggestionsBtn");
+
+function syncSuggestionsMinimizeUI(findingsCount = 0) {
+  if (!copilotBanners) return;
+  const hasContent = copilotBanners.children.length > 0;
+  const collapsed = suggestionsMinimized || !hasContent;
+  copilotBanners.classList.toggle("minimized", collapsed);
+  if (copilotDock) {
+    copilotDock.classList.toggle("collapsed", collapsed);
+  }
+  if (toggleSuggestionsBtn) {
+    toggleSuggestionsBtn.classList.toggle("hidden", !hasContent);
+    toggleSuggestionsBtn.classList.toggle("has-items", hasContent && suggestionsMinimized);
+    toggleSuggestionsBtn.setAttribute("aria-expanded", String(!collapsed));
+    const badge = findingsCount > 0 ? ` (${findingsCount})` : "";
+    toggleSuggestionsBtn.textContent = collapsed ? `▴ Show Findings${badge}` : `▾ Hide Findings${badge}`;
+  }
+}
+
+if (toggleSuggestionsBtn) {
+  toggleSuggestionsBtn.onclick = () => {
+    suggestionsMinimized = !suggestionsMinimized;
+    const count = Array.isArray(latestAnalysis?.findings) ? latestAnalysis.findings.length : 0;
+    syncSuggestionsMinimizeUI(count);
+    // Immediately reclaim or adjust vertical tile space
+    requestAnimationFrame(() => layoutEqualWidths(false));
+  };
+}
+
+// Horizontal wheel panning ONLY on empty canvas backdrop (never steals wheel events inside a tile card!)
 if (viewportStage) {
   viewportStage.addEventListener(
     "wheel",
     (e) => {
-      if (e.target.closest("canvas")) return;
+      if (e.target.closest(".tile-card")) return;
       if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && viewportStage.scrollWidth > viewportStage.clientWidth) {
         viewportStage.scrollLeft += e.deltaY;
         e.preventDefault();
@@ -3073,6 +3183,44 @@ port.onMessage.addListener((m) => {
     }
   }
 
+  if (m.type === "TILE_LOAD_COMPLETE" && m.tileId) {
+    if (pendingSearchAssists.has(m.tileId)) {
+      // Allow 900ms for SPA search widgets to hydrate before inspecting editable fields
+      setTimeout(() => triggerPendingSearchAssist(m.tileId), 900);
+    }
+  }
+
+  if (m.type === "ASSIST_SEARCH_RESULT" && m.tileId) {
+    const filled = Array.isArray(m.filled) ? m.filled : [];
+    const manual = Array.isArray(m.manualRequired) ? m.manualRequired : [];
+    const lines = [];
+    const siteLabel = m.siteName || "the opened site";
+
+    if (m.blockedReason) {
+      lines.push(`⚠️ ${siteLabel} opened, but ${m.blockedReason}`);
+    }
+    if (filled.length > 0) {
+      lines.push(
+        `Populated on ${siteLabel} (not submitted):\n` +
+          filled.map((f) => `• ${f.key}: ${f.value}`).join("\n")
+      );
+    }
+    if (manual.length > 0) {
+      lines.push(
+        `Needs manual selection on ${siteLabel}:\n` +
+          manual.map((f) => `• ${f.key} (${f.value}) — ${f.reason}`).join("\n")
+      );
+    }
+    if (filled.length > 0 || manual.length > 0) {
+      lines.push("Next step: Review the fields on the tile and click Search yourself when ready (MirrorCanvas never auto-submits or books).");
+      appendChatMessage("assistant", lines.join("\n\n"));
+      logActivity(
+        "ASSIST",
+        `${siteLabel}: populated ${filled.length} field(s), ${manual.length} require manual entry`
+      );
+    }
+  }
+
   if (m.type === "ERROR") {
     const tile = tiles.get(m.tileId);
     if (tile) {
@@ -3092,27 +3240,429 @@ urlInput.addEventListener("focus", () => {
   }
 });
 
-function isConversationalBoardQuestion(text = "") {
-  const s = String(text || "").trim();
-  if (!s || isLikelyUrl(s)) return false;
-  if (s.endsWith("?")) return true;
-  return /^(what|which|who|where|when|why|how|does|do|is|are|can|should|am\s+i|check|verify|compare|summarize|summarise|explain|find\s+any|tell\s+me)\b/i.test(s);
+// ============================================================
+// SIDE CHATBOT INTERFACE (FLOW 1 BOARD CONTEXT + FLOW 2 CLARIFICATION)
+// ============================================================
+const chatSidebar = document.getElementById("chatSidebar");
+const toggleChatBtn = document.getElementById("toggleChatBtn");
+const closeChatBtn = document.getElementById("closeChatBtn");
+const chatNewBtn = document.getElementById("chatNewBtn");
+const chatModePill = document.getElementById("chatModePill");
+const chatHypothesisBar = document.getElementById("chatHypothesisBar");
+const chatHypothesisText = document.getElementById("chatHypothesisText");
+const chatTripCard = document.getElementById("chatTripCard");
+const chatEditHypothesisBtn = document.getElementById("chatEditHypothesisBtn");
+const chatRejectHypothesisBtn = document.getElementById("chatRejectHypothesisBtn");
+const chatMessages = document.getElementById("chatMessages");
+const chatForm = document.getElementById("chatForm");
+const chatInput = document.getElementById("chatInput");
+const chatSendBtn = document.getElementById("chatSendBtn");
+
+let chatOpen = false;
+let activeChatTaskId = null;
+let chatInFlight = false;
+const pendingSearchAssists = new Map(); // tileId -> { siteName, url, searchParams, triggered, fallbackTimer }
+
+function triggerPendingSearchAssist(tileId) {
+  const pending = pendingSearchAssists.get(tileId);
+  if (!pending || pending.triggered) return;
+  pending.triggered = true;
+  if (pending.fallbackTimer) clearTimeout(pending.fallbackTimer);
+  pendingSearchAssists.delete(tileId);
+
+  const hasParams = pending.searchParams && Object.keys(pending.searchParams).length > 0;
+  if (!hasParams) return;
+
+  port.postMessage({
+    type: "ASSIST_SEARCH_FORM",
+    tileId,
+    siteName: pending.siteName,
+    searchParams: pending.searchParams
+  });
 }
 
-function askCurrentBoard(questionText) {
-  const q = String(questionText || "").trim();
-  if (!q) return;
-  currentGoal = q;
-  hideOmniSuggestions();
-  setHudBadge("yellow", "ASKING BOARD...");
-  hudMessage.textContent = `Analyzing open tabs & Vault for: "${q}"`;
-  pendingManualAnalyze = true;
-  logActivity("GOAL", `Explicit user question: "${q}"`);
-  if (tiles.size > 0) {
-    port.postMessage({ type: "EXTRACT_ALL_TILES" });
-  } else {
-    analyzeTilesSnapshot([]);
+function setChatSidebarOpen(open) {
+  chatOpen = Boolean(open);
+  if (chatSidebar) chatSidebar.classList.toggle("collapsed", !chatOpen);
+  if (toggleChatBtn) {
+    toggleChatBtn.classList.toggle("active", chatOpen);
+    toggleChatBtn.setAttribute("aria-expanded", String(chatOpen));
   }
+  if (chatOpen && chatInput) {
+    setTimeout(() => chatInput.focus(), 120);
+  }
+  setTimeout(() => layoutEqualWidths(false), 220);
+}
+
+if (toggleChatBtn) {
+  toggleChatBtn.onclick = () => setChatSidebarOpen(!chatOpen);
+}
+if (closeChatBtn) {
+  closeChatBtn.onclick = () => setChatSidebarOpen(false);
+}
+
+function updateChatHypothesisBar(hypothesis, taskId) {
+  if (taskId) activeChatTaskId = taskId;
+  if (!chatHypothesisBar || !chatHypothesisText) return;
+  const clean = String(hypothesis || "").trim();
+  if (!clean) {
+    chatHypothesisBar.classList.add("hidden");
+    return;
+  }
+  chatHypothesisText.innerHTML = `<b>Working goal:</b> ${escapeHtml(clean)}`;
+  chatHypothesisBar.classList.remove("hidden");
+}
+
+function updateChatTripCard(taskContext) {
+  if (!chatTripCard) return;
+  const st = taskContext && taskContext.structuredState ? taskContext.structuredState : null;
+  const p = st && st.parameters ? st.parameters : null;
+  if (!st || !p || (st.domain !== "travel" && !p.destination && !p.origin)) {
+    chatTripCard.classList.add("hidden");
+    chatTripCard.innerHTML = "";
+    return;
+  }
+
+  const route = p.origin && p.destination
+    ? `${p.origin} → ${p.destination}`
+    : p.destination || p.origin || "Active Trip";
+  const startDate = p.departureDate || p.checkInDate || "";
+  const endDate = p.returnDate || p.checkOutDate || "";
+  const dates = startDate && endDate ? `${startDate} – ${endDate}` : startDate || endDate || "Dates pending";
+
+  const pills = [];
+  for (const c of (st.confirmed || []).slice(0, 4)) {
+    if (c.key === "origin" || c.key === "destination" || c.key === "departureDate" || c.key === "returnDate") continue;
+    pills.push(`<span class="trip-pill confirmed" title="Confirmed (${escapeHtml(c.sourceTitle || c.sourceId)})">✓ ${escapeHtml(c.key)}: ${escapeHtml(c.value)}</span>`);
+  }
+  for (const inf of (st.inferred || []).slice(0, 3)) {
+    pills.push(`<span class="trip-pill inferred" title="${escapeHtml(inf.note || "Assumed/inferred")}">~ ${escapeHtml(inf.key)}: ${escapeHtml(inf.value)} (assumed)</span>`);
+  }
+  for (const unv of (st.unverified || []).slice(0, 2)) {
+    const label = typeof unv === "string" ? unv : unv.text;
+    if (label) {
+      pills.push(`<span class="trip-pill unverified">? ${escapeHtml(label)}</span>`);
+    }
+  }
+
+  chatTripCard.innerHTML = `
+    <div class="chat-trip-header">
+      <span class="chat-trip-route">🧭 ${escapeHtml(route)}</span>
+      <span class="chat-trip-dates">${escapeHtml(dates)}</span>
+    </div>
+    ${pills.length ? `<div class="chat-trip-pills">${pills.join("")}</div>` : ""}
+  `;
+  chatTripCard.classList.remove("hidden");
+}
+
+function appendChatMessage(role, text, extras = {}) {
+  if (!chatMessages) return null;
+  const wrap = document.createElement("div");
+  wrap.className = `chat-msg ${role === "user" ? "user" : "assistant"}`;
+
+  const bubble = document.createElement("div");
+  bubble.className = "chat-msg-bubble";
+  bubble.textContent = String(text || "");
+  wrap.appendChild(bubble);
+
+  // Quick-reply chips (e.g., clarifying question options)
+  if (Array.isArray(extras.quickReplies) && extras.quickReplies.length > 0) {
+    const row = document.createElement("div");
+    row.className = "chat-quick-replies";
+    for (const qr of extras.quickReplies) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "chat-quick-chip";
+      chip.textContent = qr;
+      chip.onclick = () => {
+        row.remove();
+        sendChatMessage(qr);
+      };
+      row.appendChild(chip);
+    }
+    wrap.appendChild(row);
+  }
+
+  // Approval-gated Verified External Sources (NEVER auto-opened!)
+  if (Array.isArray(extras.proposedSources) && extras.proposedSources.length > 0) {
+    const box = document.createElement("div");
+    box.className = "chat-sources-box";
+
+    const head = document.createElement("div");
+    head.className = "chat-sources-head";
+    head.innerHTML = `<span>Suggested sources (${extras.proposedSources.length}) · Approve to open</span>`;
+
+    if (extras.proposedSources.length > 1) {
+      const openAll = document.createElement("button");
+      openAll.type = "button";
+      openAll.className = "chat-source-open-btn";
+      openAll.textContent = "Approve & Open All";
+      openAll.onclick = () => {
+        openAll.disabled = true;
+        openAll.classList.add("opened");
+        openAll.textContent = "Opened";
+        extras.proposedSources.forEach((src, i) => {
+          setTimeout(() => {
+            spawnTile(src.url, currentDefaultMode);
+            if (activeChatTaskId) {
+              fetch(`${HELPER_BASE_URL}/task/feedback`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ taskId: activeChatTaskId, kind: "approve_action", actionTitle: src.label, actionKind: "open_sources" })
+              }).catch(() => {});
+            }
+          }, i * 160);
+        });
+        box.querySelectorAll(".chat-source-open-btn").forEach((b) => {
+          b.disabled = true;
+          b.classList.add("opened");
+          b.textContent = "Opened";
+        });
+        logActivity("BOARD", `User approved opening ${extras.proposedSources.length} verified source(s)`);
+      };
+      head.appendChild(openAll);
+    }
+    box.appendChild(head);
+
+    for (const src of extras.proposedSources) {
+      const row = document.createElement("div");
+      row.className = "chat-source-row";
+      row.innerHTML = `
+        <div class="chat-source-meta">
+          <div class="chat-source-label">${escapeHtml(src.label)}</div>
+          <div class="chat-source-why">${escapeHtml(src.why || "")}</div>
+        </div>
+        <button type="button" class="chat-source-open-btn">+ Open</button>
+      `;
+      const btn = row.querySelector(".chat-source-open-btn");
+      btn.onclick = () => {
+        btn.disabled = true;
+        btn.classList.add("opened");
+        btn.textContent = "Opened";
+        spawnTile(src.url, currentDefaultMode);
+        logActivity("BOARD", `User approved opening "${src.label}"`);
+        if (activeChatTaskId) {
+          fetch(`${HELPER_BASE_URL}/task/feedback`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ taskId: activeChatTaskId, kind: "approve_action", actionTitle: src.label, actionKind: "open_sources" })
+          }).catch(() => {});
+        }
+      };
+      box.appendChild(row);
+    }
+    wrap.appendChild(box);
+  }
+
+  chatMessages.appendChild(wrap);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+  return wrap;
+}
+
+function buildCurrentBoardSnapshotsForChat() {
+  const out = [];
+  for (const [tId, tile] of tiles.entries()) {
+    const snap = lastMergedSnapshots.find((s) => s.tileId === tId) || tileContexts.get(tId) || {};
+    if (tile.isLocalDoc) {
+      let docName = "Vault Document";
+      try {
+        docName = new URL(tile.url).searchParams.get("name") || docName;
+      } catch (_) {}
+      const pageState = vaultDocPageState.get(docName);
+      out.push({
+        tileId: tId,
+        url: tile.url,
+        isLocalDoc: true,
+        focused: tId === focusedTileId,
+        title: `Open Document: ${docName}`,
+        text: (pageState && pageState.text ? pageState.text : snap.text || "").slice(0, 4000),
+        inputs: [],
+        actions: []
+      });
+      continue;
+    }
+    out.push({
+      tileId: tId,
+      url: snap.url || tile.url || "",
+      title: snap.title || tile.getDomain(tile.url || ""),
+      text: snap.text || "",
+      blocks: Array.isArray(snap.blocks) ? snap.blocks : undefined,
+      structuredData: Array.isArray(snap.structuredData) ? snap.structuredData : undefined,
+      structuredTypes: Array.isArray(snap.structuredTypes) ? snap.structuredTypes : undefined,
+      selectedText: snap.selectedText || "",
+      domHints: snap.domHints || undefined,
+      inputs: Array.isArray(snap.inputs) ? snap.inputs : [],
+      actions: Array.isArray(snap.actions) ? snap.actions : [],
+      focused: tId === focusedTileId
+    });
+  }
+  return out;
+}
+
+async function sendChatMessage(rawText) {
+  const msg = String(rawText || "").trim();
+  if (!msg || chatInFlight) return;
+
+  setChatSidebarOpen(true);
+  currentGoal = msg;
+  dismissedBanners.clear();
+  appendChatMessage("user", msg);
+
+  if (chatInput) chatInput.value = "";
+  chatInFlight = true;
+  if (chatSendBtn) chatSendBtn.disabled = true;
+  if (chatModePill) chatModePill.textContent = tiles.size > 0 ? "Analyzing board..." : "Thinking...";
+
+  const thinkingEl = appendChatMessage(
+    "assistant",
+    tiles.size > 0
+      ? "Reading your open tabs & Vault documents..."
+      : "Thinking through your goal..."
+  );
+
+  try {
+    const boardTiles = buildCurrentBoardSnapshotsForChat();
+    const resp = await fetch(`${HELPER_BASE_URL}/goal/converse`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: msg,
+        tiles: boardTiles,
+        taskId: activeChatTaskId || latestAnalysis?.activeTaskContext?.taskId || null,
+        approvedDocsOnly: true
+      })
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+
+    if (thinkingEl) thinkingEl.remove();
+
+    if (data.taskId) activeChatTaskId = data.taskId;
+    if (data.hypothesis) updateChatHypothesisBar(data.hypothesis, data.taskId);
+    if (data.taskContext) updateChatTripCard(data.taskContext);
+    if (chatModePill) {
+      chatModePill.textContent =
+        data.flow === "trip_intake"
+          ? "Trip Context"
+          : data.flow === "existing_context"
+          ? "Board Context"
+          : data.mode === "research_plan"
+          ? "Research Plan"
+          : "Clarifying";
+    }
+
+    appendChatMessage("assistant", data.reply || "Done.", {
+      quickReplies: data.quickReplies || [],
+      proposedSources: data.proposedSources || []
+    });
+
+    // Stage 2: Execute explicit user-commanded direct booking website opening (single OR multi-provider batch!)
+    if (
+      data.browserAction &&
+      (data.browserAction.kind === "open_and_assist" || data.browserAction.kind === "open_and_assist_batch")
+    ) {
+      const act = data.browserAction;
+      const sitesToOpen =
+        Array.isArray(act.sites) && act.sites.length > 0
+          ? act.sites
+          : act.url
+          ? [{ siteName: act.siteName, url: act.url, searchExecutedDirectly: act.searchExecutedDirectly }]
+          : [];
+
+      sitesToOpen.forEach((site, idx) => {
+        if (!site || !site.url) return;
+        setTimeout(() => {
+          const newTileId = spawnTile(site.url, currentDefaultMode);
+          logActivity("BOARD", `Opened ${site.siteName || site.providerName || site.url} (${site.url})`);
+          // Only run DOM form assist when the URL did NOT already execute the search directly
+          if (newTileId && !site.searchExecutedDirectly && act.searchParams && Object.keys(act.searchParams).length > 0) {
+            const fallbackTimer = setTimeout(() => {
+              triggerPendingSearchAssist(newTileId);
+            }, 5500);
+            pendingSearchAssists.set(newTileId, {
+              siteName: site.siteName || act.siteName,
+              url: site.url,
+              searchParams: act.searchParams,
+              triggered: false,
+              fallbackTimer
+            });
+          }
+        }, idx * 240);
+      });
+    }
+
+    // If Flow 1 also ran full V2 analysis, keep the bottom dock in sync too
+    if (data.analysis && data.analysis.version === 2) {
+      latestAnalysis = data.analysis;
+      evaluateProactiveCopilot();
+    }
+  } catch (err) {
+    if (thinkingEl) thinkingEl.remove();
+    appendChatMessage(
+      "assistant",
+      `Could not reach the local helper on ${HELPER_BASE_URL} (${err.message}). Make sure node local-helper/server.js is running.`
+    );
+    if (chatModePill) chatModePill.textContent = "Offline";
+  } finally {
+    chatInFlight = false;
+    if (chatSendBtn) chatSendBtn.disabled = false;
+  }
+}
+
+function openChatWithPrompt(text) {
+  setChatSidebarOpen(true);
+  sendChatMessage(text);
+}
+
+if (chatForm) {
+  chatForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (chatInput) sendChatMessage(chatInput.value);
+  });
+}
+
+if (chatNewBtn) {
+  chatNewBtn.onclick = () => {
+    activeChatTaskId = null;
+    currentGoal = "";
+    if (chatHypothesisBar) chatHypothesisBar.classList.add("hidden");
+    if (chatModePill) chatModePill.textContent = "Ready";
+    if (chatMessages) {
+      chatMessages.innerHTML = `<div class="chat-msg assistant"><div class="chat-msg-bubble">Started a fresh conversation. Tell me what you're working on or ask about your open tabs &amp; Vault docs.</div></div>`;
+    }
+  };
+}
+
+if (chatEditHypothesisBtn) {
+  chatEditHypothesisBtn.onclick = async () => {
+    const nextGoal = window.prompt("Correct what you're trying to accomplish:", currentGoal || "");
+    if (!nextGoal || !nextGoal.trim()) return;
+    const clean = nextGoal.trim();
+    currentGoal = clean;
+    updateChatHypothesisBar(clean, activeChatTaskId);
+    if (activeChatTaskId) {
+      await fetch(`${HELPER_BASE_URL}/task/feedback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ taskId: activeChatTaskId, kind: "correct_goal", text: clean })
+      }).catch(() => {});
+    }
+    sendChatMessage(`Actually, my goal is: ${clean}`);
+  };
+}
+
+if (chatRejectHypothesisBtn) {
+  chatRejectHypothesisBtn.onclick = async () => {
+    if (activeChatTaskId) {
+      await fetch(`${HELPER_BASE_URL}/task/feedback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ taskId: activeChatTaskId, kind: "reject_hypothesis" })
+      }).catch(() => {});
+    }
+    if (chatHypothesisBar) chatHypothesisBar.classList.add("hidden");
+    appendChatMessage("assistant", "Got it — I've cleared that assumption. What are you actually working on?");
+  };
 }
 
 const askBoardBtn = document.getElementById("askBoardBtn");
@@ -3120,19 +3670,87 @@ if (askBoardBtn) {
   askBoardBtn.onclick = () => {
     const val = urlInput.value.trim();
     if (!val) {
-      urlInput.focus();
-      setHudBadge("slate", "ASK YOUR BOARD");
-      hudMessage.textContent = 'Type a question (e.g. "What am I missing here?") and click Ask.';
+      setChatSidebarOpen(true);
       return;
     }
-    askCurrentBoard(val);
+    hideOmniSuggestions();
+    urlInput.value = "";
+    openChatWithPrompt(val);
   };
+}
+
+const QUICK_SITE_MAP = {
+  linkedin: "https://www.linkedin.com",
+  youtube: "https://www.youtube.com",
+  yt: "https://www.youtube.com",
+  chatgpt: "https://chatgpt.com",
+  gpt: "https://chatgpt.com",
+  claude: "https://claude.ai",
+  gemini: "https://gemini.google.com",
+  github: "https://github.com",
+  gmail: "https://mail.google.com",
+  google: "https://www.google.com",
+  amazon: "https://www.amazon.in",
+  flipkart: "https://www.flipkart.com",
+  reddit: "https://www.reddit.com",
+  wikipedia: "https://en.wikipedia.org",
+  wiki: "https://en.wikipedia.org",
+  leetcode: "https://leetcode.com",
+  lenovo: "https://www.lenovo.com",
+  notion: "https://www.notion.so",
+  figma: "https://www.figma.com",
+  stackoverflow: "https://stackoverflow.com",
+  mdn: "https://developer.mozilla.org",
+  notebookcheck: "https://www.notebookcheck.net",
+  rtings: "https://www.rtings.com",
+  nykaa: "https://www.nykaa.com",
+  myntra: "https://www.myntra.com"
+};
+
+function editDist(a, b) {
+  if (Math.abs(a.length - b.length) > 2) return 3;
+  const dp = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+    }
+  }
+  return dp[a.length][b.length];
+}
+
+function resolveSingleWordSiteUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s || /\s/.test(s) || s.endsWith("?")) return null;
+  const low = s.toLowerCase();
+  if (QUICK_SITE_MAP[low]) return QUICK_SITE_MAP[low];
+  // Catch common 1-2 char typos like "linedin" -> linkedin, "youtub" -> youtube, "chatgtp" -> chatgpt
+  if (low.length >= 4 && /^[a-z0-9-]+$/.test(low)) {
+    let bestUrl = null;
+    let bestD = 3;
+    for (const [k, url] of Object.entries(QUICK_SITE_MAP)) {
+      if (k.length < 4) continue;
+      const d = editDist(low, k);
+      if (d <= 2 && d < bestD) {
+        bestD = d;
+        bestUrl = url;
+      }
+    }
+    if (bestUrl) return bestUrl;
+    return `https://www.${low}.com`;
+  }
+  return null;
 }
 
 spawnBtn.onclick = async () => {
   const val = urlInput.value.trim();
   if (!val) return;
 
+  // 1. Direct URLs spawn immediately onto the canvas
   if (isLikelyUrl(val)) {
     hideOmniSuggestions();
     spawnTile(val);
@@ -3140,23 +3758,20 @@ spawnBtn.onclick = async () => {
     return;
   }
 
-  // If the user already has tiles open and asks a conversational question, answer it directly on the board!
-  if (tiles.size > 0 && isConversationalBoardQuestion(val)) {
-    askCurrentBoard(val);
+  // 2. Single-word site name or typo (e.g. "linkedin", "linedin", "youtube", "chatgpt") -> open that site!
+  const quickSiteUrl = resolveSingleWordSiteUrl(val);
+  if (quickSiteUrl) {
+    hideOmniSuggestions();
+    spawnTile(quickSiteUrl);
+    urlInput.value = "";
     return;
   }
 
-  currentGoal = val;
-  const helperSites = await fetchIntentSites(val);
-  if (helperSites && helperSites.length > 0) {
-    openSitesForGoal(helperSites, val);
-    return;
-  }
-
-  const fallback = getMockOmniPlan(val);
-  if (fallback.suggestions.length > 0) {
-    openSitesForGoal(fallback.suggestions, val);
-  }
+  // 3. Multi-word goals & questions NEVER auto-open random websites:
+  // open the Side Chatbot Partner to understand, clarify if needed, and ask approval before opening sources!
+  hideOmniSuggestions();
+  urlInput.value = "";
+  openChatWithPrompt(val);
 };
 
 urlInput.addEventListener("keydown", (e) => {
