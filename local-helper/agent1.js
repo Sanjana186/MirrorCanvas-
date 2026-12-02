@@ -1104,6 +1104,75 @@ function scoreAndSelectBlocksForSource(source, taskProfile, relationships, idfMa
 // MAIN AGENT 1 ENTRYPOINT -> produces per-group ContextPackages
 // ============================================================================
 
+/**
+ * Defensible Vault Document Relevance Gate:
+ * Background Vault docs (not explicitly opened as a board tile) are ONLY kept in a task group
+ * when there is a defensible evidence-backed connection (shared entity, matching form inputs,
+ * explicit user mention, or strong non-spurious domain overlap). Prevents resumes/marksheets
+ * from leaking into travel planning or unrelated browsing tasks!
+ */
+function hasDefensibleVaultConnection(docSrc, tabSources = [], explicitGoal = "", idfMap = null) {
+  if (!docSrc || docSrc.kind !== "document") return true;
+  // If user explicitly opened the Vault doc as a tile on the board, always allow it
+  if (docSrc.attention && (docSrc.attention.selected || docSrc.attention.focused)) return true;
+
+  const docTitle = String(docSrc.title || "").toLowerCase();
+  const docText = `${docTitle} ${(docSrc.blocks || []).slice(0, 12).map((b) => b.text).join(" ")}`.toLowerCase();
+  const goalLow = String(explicitGoal || "").toLowerCase();
+
+  // 1. User explicitly mentioned this file or document type in their goal
+  const docStem = docTitle.replace(/\.[a-z0-9]+$/i, "").replace(/[_-]+/g, " ").trim();
+  if (goalLow && docStem.length >= 3 && goalLow.includes(docStem)) return true;
+  if (goalLow && /\b(resume|cv|marksheet|transcript|invoice|receipt|passport|visa|aadhaar|pan|vault|document|pdf)\b/i.test(goalLow)) {
+    const gSim = weightedSimilarity(goalLow, docText, idfMap);
+    if (gSim >= 0.08) return true;
+  }
+
+  if (!tabSources || tabSources.length === 0) return false;
+
+  // Detect if tabs are clearly travel-planning while doc is a career/academic doc (resume/marksheet)
+  const tabsCombined = tabSources
+    .map((t) => `${t.title || ""} ${t.url || ""} ${(t.blocks || []).slice(0, 6).map((b) => b.text).join(" ")}`)
+    .join(" ")
+    .toLowerCase();
+  const isTravelBoard = /\b(flight|flights|hotel|hotels|resort|check-in|check-out|airline|indigo|makemytrip|cleartrip|goibibo|booking\.com|agoda|tripadvisor|itinerary|airport)\b/i.test(tabsCombined);
+  const isCareerOrAcademicDoc = /\b(resume|curriculum vitae|cgpa|marksheet|semester|internship|b\.tech|linkedin\.com\/in)\b/i.test(docText);
+
+  if (isTravelBoard && isCareerOrAcademicDoc) {
+    // Only allow if there is an actual booking/travel form asking for personal profile fields
+    const hasPersonalForm = tabSources.some((t) => t.role === "FORM_TARGET" && (t.inputs || []).length >= 3);
+    if (!hasPersonalForm) return false;
+  }
+
+  for (const tab of tabSources) {
+    // 2. Strong typed-entity match (invoice ID, reference ID, amount, email, phone)
+    const rels = buildCrossSourceRelationships([docSrc, tab]);
+    const strongEntityMatch = rels.some(
+      (r) =>
+        (r.relation === "same_value" && r.confidence >= 0.85) ||
+        (r.relation === "possible_mismatch" && ["currency_amount", "id_code", "date"].includes(r.entityType) && r.confidence >= 0.8)
+    );
+    if (strongEntityMatch) return true;
+
+    // 3. Form-target input alignment (>= 2 comparable fields, e.g. Job Application + Resume)
+    if (tab.role === "FORM_TARGET" && (tab.inputs || []).length >= 2) {
+      const truthLabels = (docSrc.entities || []).map((e) => e.label || e.type).filter(Boolean);
+      let fieldHits = 0;
+      for (const inp of tab.inputs) {
+        if (truthLabels.some((tl) => labelsAreComparable(inp.label, tl))) fieldHits += 1;
+      }
+      if (fieldHits >= 2) return true;
+    }
+
+    // 4. Genuine high semantic overlap (not weak generic city/name overlap)
+    const tabSummary = `${tab.title || ""} ${(tab.blocks || []).slice(0, 12).map((b) => b.text).join(" ")}`;
+    const semSim = weightedSimilarity(docText, tabSummary, idfMap);
+    if (semSim >= 0.25 && !(isTravelBoard && isCareerOrAcademicDoc)) return true;
+  }
+
+  return false;
+}
+
 async function runAgent1({ sources = [], goal = "", priorTasks = [], callGeminiJson, callGeminiVision, allowLlm = true }) {
   const idfMap = buildIdfMap(sources, goal);
 
@@ -1137,7 +1206,24 @@ async function runAgent1({ sources = [], goal = "", priorTasks = [], callGeminiJ
       continue;
     }
 
-    const groupSources = group.sourceIds.map((id) => sourceById.get(id)).filter(Boolean);
+    const rawGroupSources = group.sourceIds.map((id) => sourceById.get(id)).filter(Boolean);
+    const groupTabs = rawGroupSources.filter((s) => s.kind !== "document");
+    const groupSources = [];
+    const vaultExcluded = [];
+    for (const src of rawGroupSources) {
+      if (src.kind === "document" && !hasDefensibleVaultConnection(src, groupTabs, goal, idfMap)) {
+        vaultExcluded.push({
+          sourceId: src.sourceId,
+          title: src.title,
+          kind: src.kind,
+          role: src.role,
+          readability: src.readability,
+          reason: "UNRELATED_VAULT_DOC"
+        });
+        continue;
+      }
+      groupSources.push(src);
+    }
     if (groupSources.length === 0) continue;
 
     // 2. Selective Vision Fallback ONLY for sources in ACTIVE/POSSIBLE groups that need it
@@ -1151,7 +1237,7 @@ async function runAgent1({ sources = [], goal = "", priorTasks = [], callGeminiJ
     const relationships = buildCrossSourceRelationships(groupSources);
 
     // 4. Local relevance block scoring & bounded packing per source
-    const excludedInGroup = [...globalExcluded];
+    const excludedInGroup = [...globalExcluded, ...vaultExcluded];
     const packedSources = [];
 
     for (const src of groupSources) {

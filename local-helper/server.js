@@ -13,6 +13,7 @@ const {
   isMockMode,
   taskContextStore
 } = require("./gemini");
+const { handleGoalConversation } = require("./sourceDiscovery");
 
 const PORT = parseInt(process.env.PORT || "4310", 10);
 const SAFE_FOLDER_PATH = (process.env.SAFE_FOLDER_PATH || "").trim() || undefined;
@@ -209,6 +210,26 @@ app.get("/activity-log", (req, res) => {
 // ============================================================================
 // TASK CONTEXT FEEDBACK & STATE (Hypothesis correction, approvals, dismissals)
 // ============================================================================
+app.post("/goal/converse", async (req, res) => {
+  try {
+    const { message = "", tiles = [], taskId = null, approvedDocsOnly = true } = req.body || {};
+    const result = await handleGoalConversation({ message, tiles, taskId, approvedDocsOnly }, fileStore);
+    if (!result.ok) {
+      return res.status(400).json(result);
+    }
+    pushActivity({
+      engine: `chat(${result.flow}:${result.mode})`,
+      action: "goal_conversation",
+      sources: (result.proposedSources || []).map((s) => s.label),
+      details: `[${result.flow}/${result.mode}] "${String(message).slice(0, 80)}" -> ${result.proposedSources.length} proposed source(s)`
+    });
+    res.json(result);
+  } catch (err) {
+    console.error("[server] /goal/converse error:", err);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.get("/task/state", (req, res) => {
   res.json({
     tasks: taskContextStore.getAllStates().map((t) => taskContextStore.getPromptSummary(t))
