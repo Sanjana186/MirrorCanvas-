@@ -505,7 +505,7 @@ async function fillFieldOnTile(tile, fieldId, value) {
   // When inserting a draft reply/prompt with no specific fieldId, if no composer is open yet,
   // auto-click a visible "Reply" button (e.g. Gmail/webmail thread) so the reply box opens first.
   if (!safeId) {
-    const openedReply = await sendCdp(tile.tabId, "Runtime.evaluate", {
+    const replyPtRes = await sendCdp(tile.tabId, "Runtime.evaluate", {
       returnByValue: true,
       expression: `(() => {
         const vis = (el) => {
@@ -514,7 +514,7 @@ async function fillFieldOnTile(tile, fieldId, value) {
           return r.width > 8 && r.height > 8;
         };
         const existing = Array.from(document.querySelectorAll('#prompt-textarea, [aria-label*="Message Body" i][contenteditable="true"], [role="textbox"][contenteditable="true"], [contenteditable="true"], textarea')).find(vis);
-        if (existing) return false;
+        if (existing) return null;
         const candidates = Array.from(document.querySelectorAll('button, [role="button"], [role="link"], span, a')).filter(vis);
         const replyBtn = candidates.find((el) => {
           const txt = (el.innerText || el.textContent || '').trim();
@@ -523,15 +523,19 @@ async function fillFieldOnTile(tile, fieldId, value) {
         });
         if (replyBtn) {
           replyBtn.scrollIntoView({ block: 'center', behavior: 'instant' });
-          replyBtn.click();
-          return true;
+          const r = replyBtn.getBoundingClientRect();
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
         }
-        return false;
+        return null;
       })()`
     }).catch(() => null);
 
-    if (openedReply && openedReply.result && openedReply.result.value === true) {
-      await new Promise((r) => setTimeout(r, 550));
+    const pt = replyPtRes && replyPtRes.result ? replyPtRes.result.value : null;
+    if (pt && typeof pt.x === "number" && typeof pt.y === "number") {
+      await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y }).catch(() => {});
+      await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 }).catch(() => {});
+      await sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 700));
     }
   }
 
