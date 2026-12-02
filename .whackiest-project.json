@@ -1,0 +1,12 @@
+{
+  "name": "MirrorCanvas — The Spatial Intent Cockpit",
+  "tagline": "Infinite 2D spatial cockpit tele-operating live, authenticated Chrome tabs with a shared AI cognitive bus and local Document-to-Web Bridge",
+  "track": "Track 2: Beyond The Browser (wHACKiest 2026)",
+  "team": "CodeVerse (MSRIT)",
+  "problemStatement": "Web tabs are isolated silos that force humans to act as manual copy-paste middleware—re-typing local PDF data across 3–4 forms and catching cross-site contradictions (like train arrival vs. hotel check-in clashes) in their heads. MirrorCanvas replaces isolated tabs with live 2D website tiles tele-operated via Chrome DevTools Protocol (CDP), paired with a local opt-in Document Vault (pdf-parse + offline Tesseract OCR), a rules-first + Gemini Flash cross-tab conflict engine, ElevenLabs voice alerts, and 1-click native bank-grade checkout handoff.",
+  "members": [
+    "Tayi Chakrika (Lead + CDP Core) — 1MS24CS200",
+    "Manaswini U (Frontend Spatial Canvas UI) — 1MS24IS135",
+    "Sanjana K R (Local Helper + AI + Docs + Brownie Challenge) — 1MS24IS106"
+  ]
+}
