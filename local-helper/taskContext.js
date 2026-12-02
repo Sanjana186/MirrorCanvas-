@@ -9,6 +9,52 @@
  */
 
 const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+
+function createEmptyStructuredState() {
+  return {
+    domain: null,
+    parameters: {},
+    facts: {},
+    confirmed: [],
+    inferred: [],
+    unverified: [],
+    flights: { shortlisted: [], selected: null },
+    hotels: { shortlisted: [], selected: null },
+    itinerary: [],
+    geoCache: {},
+    changeHistory: [],
+    selections: [],
+    timings: [],
+    unresolvedConstraints: []
+  };
+}
+
+function ensureStructuredState(ctx) {
+  if (!ctx) return null;
+  if (!ctx.structuredState || typeof ctx.structuredState !== "object") {
+    ctx.structuredState = createEmptyStructuredState();
+    return ctx.structuredState;
+  }
+  const st = ctx.structuredState;
+  if (!st.parameters) st.parameters = {};
+  if (!st.facts) st.facts = {};
+  if (!Array.isArray(st.confirmed)) st.confirmed = [];
+  if (!Array.isArray(st.inferred)) st.inferred = [];
+  if (!Array.isArray(st.unverified)) st.unverified = [];
+  if (!st.flights || typeof st.flights !== "object") st.flights = { shortlisted: [], selected: null };
+  if (!Array.isArray(st.flights.shortlisted)) st.flights.shortlisted = [];
+  if (!st.hotels || typeof st.hotels !== "object") st.hotels = { shortlisted: [], selected: null };
+  if (!Array.isArray(st.hotels.shortlisted)) st.hotels.shortlisted = [];
+  if (!Array.isArray(st.itinerary)) st.itinerary = [];
+  if (!st.geoCache || typeof st.geoCache !== "object") st.geoCache = {};
+  if (!Array.isArray(st.changeHistory)) st.changeHistory = [];
+  if (!Array.isArray(st.selections)) st.selections = [];
+  if (!Array.isArray(st.timings)) st.timings = [];
+  if (!Array.isArray(st.unresolvedConstraints)) st.unresolvedConstraints = [];
+  return st;
+}
 
 function normalizeSig(text = "") {
   return String(text || "")
@@ -28,9 +74,47 @@ function tokenOverlap(a = "", b = "") {
 }
 
 class TaskContextStore {
-  constructor() {
+  constructor(opts = {}) {
     this.contexts = new Map(); // taskId -> TaskContext
     this.maxContexts = 25;
+    this.persistEnabled = opts.persist !== false && process.env.MC_DISABLE_TASK_PERSIST !== "1";
+    this.persistPath = opts.persistPath || path.join(__dirname, ".cache", "task-contexts.json");
+    this._saveTimer = null;
+    if (this.persistEnabled) {
+      this._loadFromDisk();
+    }
+  }
+
+  _loadFromDisk() {
+    try {
+      if (!fs.existsSync(this.persistPath)) return;
+      const raw = fs.readFileSync(this.persistPath, "utf8");
+      const parsed = JSON.parse(raw);
+      const now = Date.now();
+      const ttlMs = 6 * 60 * 60 * 1000; // 6-hour trip continuity across helper restarts
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || !item.taskId) continue;
+          if (now - (item.updatedAt || 0) > ttlMs) continue;
+          ensureStructuredState(item);
+          this.contexts.set(item.taskId, item);
+        }
+      }
+    } catch (_) {}
+  }
+
+  _scheduleSave() {
+    if (!this.persistEnabled) return;
+    if (this._saveTimer) clearTimeout(this._saveTimer);
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      const payload = JSON.stringify([...this.contexts.values()].slice(-this.maxContexts), null, 2);
+      const dir = path.dirname(this.persistPath);
+      fs.promises
+        .mkdir(dir, { recursive: true })
+        .then(() => fs.promises.writeFile(this.persistPath, payload, "utf8"))
+        .catch(() => {});
+    }, 250);
   }
 
   /**
@@ -121,17 +205,7 @@ class TaskContextStore {
       dismissedActions: [],
       conversationHistory: [],
       userConstraints: [],
-      structuredState: {
-        domain: null,
-        parameters: {},
-        facts: {},
-        confirmed: [],
-        inferred: [],
-        unverified: [],
-        selections: [],
-        timings: [],
-        unresolvedConstraints: []
-      },
+      structuredState: createEmptyStructuredState(),
       turnCount: 1,
       createdAt: now,
       updatedAt: now
@@ -169,17 +243,7 @@ class TaskContextStore {
       dismissedActions: [],
       conversationHistory: [],
       userConstraints: [],
-      structuredState: {
-        domain: null,
-        parameters: {},
-        facts: {},
-        confirmed: [],
-        inferred: [],
-        unverified: [],
-        selections: [],
-        timings: [],
-        unresolvedConstraints: []
-      },
+      structuredState: createEmptyStructuredState(),
       turnCount: 0,
       createdAt: now,
       updatedAt: now
@@ -353,7 +417,176 @@ class TaskContextStore {
       .map((f) => ({ key: f.key, value: f.value, sourceId: f.sourceId, sourceTitle: f.sourceTitle, note: f.note }));
 
     ctx.updatedAt = now;
+    this._scheduleSave();
     return st;
+  }
+
+  /**
+   * Shortlist or select a flight/hotel option with full source provenance.
+   * Records a changeHistory entry whenever replacing an already-selected option
+   * so downstream dependency/cascade re-evaluation knows exactly what changed.
+   */
+  upsertTripOption(taskId, category, option = {}, { select = false } = {}) {
+    const ctx = this.contexts.get(taskId);
+    if (!ctx) return null;
+    const st = ensureStructuredState(ctx);
+    st.domain = "travel";
+    const now = Date.now();
+    const bucket = category === "hotel" ? st.hotels : st.flights;
+    const prefix = category === "hotel" ? "htl" : "flt";
+
+    const label = String(
+      option.label ||
+        (category === "hotel"
+          ? option.name || "Hotel Option"
+          : [option.airline, option.flightNumber].filter(Boolean).join(" ") || "Flight Option")
+    )
+      .trim()
+      .slice(0, 140);
+
+    const id = option.id || `${prefix}_${normalizeSig(label).replace(/\s+/g, "_").slice(0, 28) || crypto.randomBytes(3).toString("hex")}`;
+    const normalized = {
+      ...option,
+      id,
+      label,
+      status: ["confirmed", "inferred", "unverified"].includes(option.status) ? option.status : select ? "confirmed" : "inferred",
+      sourceId: String(option.sourceId || "user").slice(0, 80),
+      sourceTitle: String(option.sourceTitle || option.sourceId || "User selection").slice(0, 120),
+      quote: option.quote ? String(option.quote).slice(0, 220) : undefined,
+      updatedAt: now
+    };
+
+    const existingIdx = bucket.shortlisted.findIndex((x) => x.id === id || normalizeSig(x.label) === normalizeSig(label));
+    if (existingIdx >= 0) {
+      bucket.shortlisted[existingIdx] = { ...bucket.shortlisted[existingIdx], ...normalized };
+    } else {
+      bucket.shortlisted.push(normalized);
+      bucket.shortlisted = bucket.shortlisted.slice(-10);
+    }
+
+    let changeEvent = null;
+    if (select) {
+      const prev = bucket.selected;
+      if (prev && prev.id !== normalized.id) {
+        changeEvent = {
+          at: now,
+          category,
+          prevId: prev.id,
+          prevLabel: prev.label,
+          nextId: normalized.id,
+          nextLabel: normalized.label,
+          sourceId: normalized.sourceId
+        };
+        st.changeHistory.push(changeEvent);
+        st.changeHistory = st.changeHistory.slice(-20);
+      }
+      bucket.selected = { ...normalized, status: "confirmed" };
+    }
+
+    // Resolve matching unverified gap
+    const resolveKey = category === "hotel" ? "hotel accommodation" : "flight options";
+    st.unverified = (st.unverified || []).filter((u) => !String(u.text || u).toLowerCase().includes(resolveKey));
+
+    // Keep legacy selections[] synced
+    const selIdx = st.selections.findIndex((s) => s.category === category && normalizeSig(s.label) === normalizeSig(label));
+    const legacySel = {
+      category,
+      label,
+      details: String(option.details || option.area || option.arriveTime || "").slice(0, 200),
+      sourceId: normalized.sourceId,
+      sourceTitle: normalized.sourceTitle,
+      confirmed: Boolean(select),
+      updatedAt: now
+    };
+    if (selIdx >= 0) st.selections[selIdx] = legacySel;
+    else st.selections.push(legacySel);
+
+    ctx.updatedAt = now;
+    this._scheduleSave();
+    return { option: normalized, selected: bucket.selected, changeEvent };
+  }
+
+  clearTripSelection(taskId, category) {
+    const ctx = this.contexts.get(taskId);
+    if (!ctx) return null;
+    const st = ensureStructuredState(ctx);
+    const bucket = category === "hotel" ? st.hotels : st.flights;
+    const prev = bucket.selected;
+    bucket.selected = null;
+    if (prev) {
+      st.changeHistory.push({
+        at: Date.now(),
+        category,
+        prevId: prev.id,
+        prevLabel: prev.label,
+        nextId: null,
+        nextLabel: null,
+        sourceId: "user"
+      });
+    }
+    ctx.updatedAt = Date.now();
+    this._scheduleSave();
+    return st;
+  }
+
+  upsertItineraryItem(taskId, item = {}) {
+    const ctx = this.contexts.get(taskId);
+    if (!ctx || !item.name) return null;
+    const st = ensureStructuredState(ctx);
+    st.domain = "travel";
+    const now = Date.now();
+    const name = String(item.name).trim().slice(0, 120);
+    const id = item.id || `act_${normalizeSig(name).replace(/\s+/g, "_").slice(0, 28) || crypto.randomBytes(3).toString("hex")}`;
+    const entry = {
+      id,
+      name,
+      area: item.area ? String(item.area).slice(0, 100) : null,
+      plannedDate: item.plannedDate || null,
+      plannedTime: item.plannedTime || null,
+      visitingHours: item.visitingHours || null,
+      closedDays: Array.isArray(item.closedDays) ? item.closedDays : [],
+      reservationRequired: typeof item.reservationRequired === "boolean" ? item.reservationRequired : null,
+      coords: item.coords || null,
+      status: ["confirmed", "inferred", "unverified"].includes(item.status) ? item.status : "inferred",
+      sourceId: String(item.sourceId || "board").slice(0, 80),
+      sourceTitle: String(item.sourceTitle || item.sourceId || "Board source").slice(0, 120),
+      quote: item.quote ? String(item.quote).slice(0, 220) : undefined,
+      updatedAt: now
+    };
+
+    const idx = st.itinerary.findIndex((x) => x.id === id || normalizeSig(x.name) === normalizeSig(name));
+    if (idx >= 0) st.itinerary[idx] = { ...st.itinerary[idx], ...entry };
+    else st.itinerary.push(entry);
+    st.itinerary = st.itinerary.slice(-20);
+
+    ctx.updatedAt = now;
+    this._scheduleSave();
+    return entry;
+  }
+
+  setGeoCacheEntry(taskId, key, geoResult) {
+    const ctx = this.contexts.get(taskId);
+    if (!ctx || !key || !geoResult) return null;
+    const st = ensureStructuredState(ctx);
+    st.geoCache[String(key).toLowerCase().slice(0, 140)] = {
+      ...geoResult,
+      fetchedAt: Date.now()
+    };
+    ctx.updatedAt = Date.now();
+    this._scheduleSave();
+    return st.geoCache[String(key).toLowerCase().slice(0, 140)];
+  }
+
+  getActiveTravelTask(taskId = null) {
+    if (taskId) {
+      const exact = this.contexts.get(taskId);
+      if (exact) return exact;
+    }
+    const now = Date.now();
+    const travelTasks = [...this.contexts.values()]
+      .filter((t) => t.structuredState?.domain === "travel" && now - (t.updatedAt || 0) <= 6 * 60 * 60 * 1000)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    return travelTasks[0] || null;
   }
 
   appendConversationTurn(taskId, role, text, extras = {}) {
@@ -537,7 +770,7 @@ class TaskContextStore {
       previouslyApprovedActions: ctx.approvedActions.slice(-5).map((a) => a.title),
       previouslyDismissedActions: ctx.dismissedActions.slice(-8).map((a) => a.title),
       userConstraints: (ctx.userConstraints || []).slice(0, 10),
-      structuredState: ctx.structuredState || { parameters: {}, selections: [], timings: [], unresolvedConstraints: [] }
+      structuredState: ensureStructuredState(ctx)
     };
   }
 

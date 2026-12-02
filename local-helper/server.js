@@ -14,6 +14,7 @@ const {
   taskContextStore
 } = require("./gemini");
 const { handleGoalConversation } = require("./sourceDiscovery");
+const { computeTravelDistance } = require("./geoService");
 
 const PORT = parseInt(process.env.PORT || "4310", 10);
 const SAFE_FOLDER_PATH = (process.env.SAFE_FOLDER_PATH || "").trim() || undefined;
@@ -234,6 +235,72 @@ app.get("/task/state", (req, res) => {
   res.json({
     tasks: taskContextStore.getAllStates().map((t) => taskContextStore.getPromptSummary(t))
   });
+});
+
+app.get("/task/trip", (req, res) => {
+  const reqId = String(req.query.taskId || "").trim() || null;
+  const ctx = taskContextStore.getActiveTravelTask(reqId);
+  res.json({
+    ok: true,
+    trip: ctx ? taskContextStore.getPromptSummary(ctx) : null
+  });
+});
+
+app.get("/geo/distance", async (req, res) => {
+  try {
+    const from = String(req.query.from || "").trim();
+    const to = String(req.query.to || "").trim();
+    const hint = String(req.query.hint || "").trim();
+    if (!from || !to) {
+      return res.status(400).json({ ok: false, error: "Missing 'from' or 'to' query parameter" });
+    }
+    const geo = await computeTravelDistance(from, to, { contextHint: hint });
+    res.json(geo);
+  } catch (err) {
+    res.status(500).json({ ok: false, method: "unverified", error: err.message });
+  }
+});
+
+app.post("/task/trip", (req, res) => {
+  try {
+    const { taskId = null, action = "", payload = {} } = req.body || {};
+    let ctx = taskContextStore.getActiveTravelTask(taskId);
+    if (!ctx && action === "merge_facts") {
+      ctx = taskContextStore.createConversationalTask(payload.hypothesis || "Travel plan");
+    }
+    if (!ctx) {
+      return res.status(404).json({ ok: false, error: "No active travel task found" });
+    }
+
+    let result = null;
+    if (action === "merge_facts") {
+      result = taskContextStore.mergeStructuredState(ctx.taskId, { domain: "travel", ...payload });
+    } else if (action === "shortlist_flight") {
+      result = taskContextStore.upsertTripOption(ctx.taskId, "flight", payload, { select: false });
+    } else if (action === "select_flight") {
+      result = taskContextStore.upsertTripOption(ctx.taskId, "flight", payload, { select: true });
+    } else if (action === "shortlist_hotel") {
+      result = taskContextStore.upsertTripOption(ctx.taskId, "hotel", payload, { select: false });
+    } else if (action === "select_hotel") {
+      result = taskContextStore.upsertTripOption(ctx.taskId, "hotel", payload, { select: true });
+    } else if (action === "add_itinerary") {
+      result = taskContextStore.upsertItineraryItem(ctx.taskId, payload);
+    } else if (action === "clear_selection") {
+      result = taskContextStore.clearTripSelection(ctx.taskId, payload.category || "flight");
+    } else {
+      return res.status(400).json({ ok: false, error: `Unsupported trip action: ${action}` });
+    }
+
+    pushActivity({
+      engine: "trip-context",
+      action: `trip_${action}`,
+      sources: [ctx.taskId],
+      details: `Updated TripContext (${action}) on ${ctx.taskId}`
+    });
+    res.json({ ok: true, result, trip: taskContextStore.getPromptSummary(ctx) });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 app.post("/task/feedback", (req, res) => {

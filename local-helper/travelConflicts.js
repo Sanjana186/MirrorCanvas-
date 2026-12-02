@@ -76,9 +76,66 @@ function isHotelSource(src) {
   return /\b(hotel|resort|stay|booking\.com|agoda\.com|check-?in|check-?out|front\s*desk|nights?)\b/i.test(hay);
 }
 
+const CITY_PATTERNS = [
+  { city: "Chennai", re: /\b(chennai|madras|maa)\b/i },
+  { city: "Goa", re: /\b(goa|baga|calangute|panaji|panjim|palolem|mopa|dabolim|goi|gox)\b/i },
+  { city: "Bangalore", re: /\b(bangalore|bengaluru|blr)\b/i },
+  { city: "Delhi", re: /\b(new\s+delhi|delhi|del)\b/i },
+  { city: "Mumbai", re: /\b(mumbai|bombay|bom)\b/i },
+  { city: "Hyderabad", re: /\b(hyderabad|hyd)\b/i },
+  { city: "Kolkata", re: /\b(kolkata|calcutta|ccu)\b/i },
+  { city: "Pune", re: /\b(pune|pnq)\b/i },
+  { city: "Jaipur", re: /\b(jaipur|jai)\b/i },
+  { city: "Kochi", re: /\b(kochi|cochin|cok)\b/i },
+  { city: "Ahmedabad", re: /\b(ahmedabad|amd)\b/i },
+  { city: "Udaipur", re: /\b(udaipur|udr)\b/i },
+  { city: "Mysore", re: /\b(mysore|mysuru)\b/i },
+  { city: "Ooty", re: /\b(ooty|udhagamandalam)\b/i },
+  { city: "Pondicherry", re: /\b(pondicherry|puducherry)\b/i },
+  { city: "Manali", re: /\b(manali)\b/i },
+  { city: "Shimla", re: /\b(shimla)\b/i },
+  { city: "Dubai", re: /\b(dubai|dxb)\b/i },
+  { city: "Singapore", re: /\b(singapore|sin)\b/i },
+  { city: "Bangkok", re: /\b(bangkok|bkk)\b/i },
+  { city: "Bali", re: /\b(bali|denpasar|dps)\b/i },
+  { city: "Tokyo", re: /\b(tokyo|shinjuku|asakusa|nrt|hnd|tyo)\b/i },
+  { city: "Kyoto", re: /\b(kyoto)\b/i },
+  { city: "London", re: /\b(london|lhr)\b/i },
+  { city: "Paris", re: /\b(paris|cdg)\b/i },
+  { city: "New York", re: /\b(new\s+york|nyc|jfk)\b/i }
+];
+
+function detectCityInText(text = "") {
+  const s = String(text || "");
+  for (const entry of CITY_PATTERNS) {
+    if (entry.re.test(s)) return entry.city;
+  }
+  return null;
+}
+
+function detectFlightDestinationCity(text = "", url = "") {
+  const s = `${text || ""} ${url || ""}`;
+  // Look for explicit "to <City>" or "Arrive <IATA/City>" first so origin city isn't confused with destination
+  const toMatch = s.match(/\b(?:to|arrive|arrives|landing\s+in|->|→)\s+([A-Za-z][A-Za-z\s]{2,24}?)(?=\s*(?:\(|on|for|at|\d|,|\||$))/i);
+  if (toMatch) {
+    const c = detectCityInText(toMatch[1]);
+    if (c) return c;
+  }
+  // Check MakeMyTrip / Cleartrip URL pattern: BLR-GOI or to=GOI
+  const urlTo = String(url || "").match(/(?:[A-Z]{3}-([A-Z]{3})|[?&]to=([A-Z]{3}))/i);
+  if (urlTo) {
+    const code = urlTo[1] || urlTo[2];
+    const c = detectCityInText(code);
+    if (c) return c;
+  }
+  return null;
+}
+
 function extractTravelFactsFromSources(sources = []) {
   const flight = {
     source: null,
+    destinationCity: null,
+    destinationBlock: null,
     arrivalTimeMin: null,
     arrivalTimeRaw: null,
     arrivalDateIso: null,
@@ -91,6 +148,10 @@ function extractTravelFactsFromSources(sources = []) {
 
   const hotel = {
     source: null,
+    city: null,
+    cityBlock: null,
+    isBooked: false,
+    cancellationBlock: null,
     checkInMin: null,
     checkInRaw: null,
     checkInDateIso: null,
@@ -107,11 +168,28 @@ function extractTravelFactsFromSources(sources = []) {
   for (const src of sources) {
     const blocks = src.selectedBlocks || [];
     if (isFlightSource(src)) {
+      if (!flight.destinationCity) {
+        const urlCity = detectFlightDestinationCity(src.title || "", src.url || "");
+        if (urlCity) {
+          flight.source = flight.source || src;
+          flight.destinationCity = urlCity;
+          if (blocks[0]) flight.destinationBlock = { blockId: blocks[0].blockId, quote: String(blocks[0].text || "").slice(0, 180) };
+        }
+      }
       for (const b of blocks) {
         const text = String(b.text || "");
         const lines = text.split(/\r?\n/);
         for (const line of lines) {
           const isReturnLine = /\b(return|returning|inbound)\b/i.test(line);
+
+          if (!isReturnLine && !flight.destinationCity) {
+            const c = detectFlightDestinationCity(line, "");
+            if (c) {
+              flight.source = flight.source || src;
+              flight.destinationCity = c;
+              flight.destinationBlock = { blockId: b.blockId, quote: line.trim().slice(0, 180) };
+            }
+          }
 
           // Arrival time (outbound)
           if (!isReturnLine && flight.arrivalTimeMin === null) {
@@ -147,10 +225,32 @@ function extractTravelFactsFromSources(sources = []) {
     }
 
     if (isHotelSource(src)) {
+      if (!hotel.city) {
+        const titleCity = detectCityInText(`${src.title || ""} ${src.url || ""}`);
+        if (titleCity) {
+          hotel.source = hotel.source || src;
+          hotel.city = titleCity;
+          if (blocks[0]) hotel.cityBlock = { blockId: blocks[0].blockId, quote: String(blocks[0].text || "").slice(0, 180) };
+        }
+      }
       for (const b of blocks) {
         const text = String(b.text || "");
         const lines = text.split(/\r?\n/);
         for (const line of lines) {
+          if (!hotel.city) {
+            const c = detectCityInText(line);
+            if (c) {
+              hotel.source = hotel.source || src;
+              hotel.city = c;
+              hotel.cityBlock = { blockId: b.blockId, quote: line.trim().slice(0, 180) };
+            }
+          }
+          if (/\b(booking\s+confirmed|reservation\s+confirmed|booked|confirmation\s*#|booking\s*id|paid)\b/i.test(line)) {
+            hotel.isBooked = true;
+          }
+          if (!hotel.cancellationBlock && /\b(cancel|cancellation|refund)\b/i.test(line)) {
+            hotel.cancellationBlock = { blockId: b.blockId, quote: line.trim().slice(0, 180) };
+          }
           // Check-in time
           if (hotel.checkInMin === null && /\bcheck-?in\b/i.test(line)) {
             const m = line.match(/(\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{2}:\d{2})/i);
@@ -230,6 +330,35 @@ function evaluateDeterministicTravelTimingConflicts(contextPackage) {
     read_method: src.readability?.method || "DOM",
     quote: blk.quote
   });
+
+  // 0. CONFIRMED DESTINATION CITY MISMATCH (e.g. Hotel booked/open in Chennai vs Flight/Trip to Goa!)
+  if (
+    flight.destinationCity &&
+    hotel.city &&
+    flight.destinationCity.toLowerCase() !== hotel.city.toLowerCase() &&
+    flight.destinationBlock &&
+    hotel.cityBlock
+  ) {
+    const bookedVerb = hotel.isBooked ? "booked" : "open/selected";
+    const cancelHint = hotel.cancellationBlock
+      ? ` Check your cancellation policy ("${hotel.cancellationBlock.quote.slice(0, 90)}").`
+      : " Check the free-cancellation window before it expires.";
+    const ev = [mkEvidence(flight.source, flight.destinationBlock), mkEvidence(hotel.source, hotel.cityBlock)];
+    if (hotel.cancellationBlock) ev.push(mkEvidence(hotel.source, hotel.cancellationBlock));
+    findings.push({
+      type: "CONFLICT",
+      status: "confirmed",
+      category: "flight_hotel",
+      title: `Destination Mismatch: Hotel in ${hotel.city} vs. Flight to ${flight.destinationCity}`,
+      severity: "critical",
+      message: `You have a hotel ${bookedVerb} in ${hotel.city} (${hotel.source.title}), while your flight is to ${flight.destinationCity}. If you changed your destination to ${flight.destinationCity}, consider cancelling or modifying your ${hotel.city} hotel booking.${cancelHint}`,
+      evidence: ev,
+      reason: `Cross-tab destination conflict: hotel location (${hotel.city}) does not match flight destination (${flight.destinationCity}).`,
+      nextStep: `Cancel or update your ${hotel.city} hotel reservation and search hotels in ${flight.destinationCity}.`,
+      confidence: 0.97,
+      action: null
+    });
+  }
 
   // 1. CONFIRMED STAY-DATE COVERAGE CONFLICT
   if (flight.arrivalDateIso && hotel.checkInDateIso && flight.arrivalDateIso < hotel.checkInDateIso && flight.arrivalBlock && hotel.dateRangeBlock) {

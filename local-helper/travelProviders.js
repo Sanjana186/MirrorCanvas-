@@ -333,6 +333,86 @@ const HOTEL_PROVIDERS = {
   }
 };
 
+function toWikiTitle(place = "") {
+  return String(place || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .join("_");
+}
+
+const ITINERARY_PROVIDERS = {
+  wikivoyage: {
+    key: "wikivoyage",
+    name: "Wikivoyage Travel Guide",
+    domain: "en.wikivoyage.org",
+    homepage: "https://en.wikivoyage.org/",
+    buildSearch({ destination, area }) {
+      const target = destination || area || "";
+      if (target) {
+        return {
+          siteName: `Wikivoyage: ${target}`,
+          url: `https://en.wikivoyage.org/wiki/${encodeURIComponent(toWikiTitle(target))}`,
+          searchExecutedDirectly: true,
+          automationMode: "direct_destination_guide",
+          limitationNote: null
+        };
+      }
+      return {
+        siteName: "Wikivoyage",
+        url: "https://en.wikivoyage.org/",
+        searchExecutedDirectly: false,
+        automationMode: "homepage_form_assist",
+        limitationNote: "Destination missing — opened Wikivoyage homepage."
+      };
+    }
+  },
+  tripadvisor: {
+    key: "tripadvisor",
+    name: "Tripadvisor Attractions",
+    domain: "www.tripadvisor.in",
+    homepage: "https://www.tripadvisor.in/",
+    buildSearch({ destination, area }) {
+      const loc = area && destination && !area.toLowerCase().includes(destination.toLowerCase())
+        ? `${area} ${destination}`
+        : destination || area || "";
+      if (loc) {
+        return {
+          siteName: `Tripadvisor Attractions (${loc})`,
+          url: `https://www.tripadvisor.in/Search?q=${encodeURIComponent(`${loc} things to do attractions`)}`,
+          searchExecutedDirectly: true,
+          automationMode: "url_search_initiated",
+          limitationNote: "Tripadvisor may show anti-bot verification on some networks; Wikivoyage is opened alongside as a reliable structured guide."
+        };
+      }
+      return {
+        siteName: "Tripadvisor",
+        url: "https://www.tripadvisor.in/",
+        searchExecutedDirectly: false,
+        automationMode: "homepage_form_assist",
+        limitationNote: "Destination missing — opened Tripadvisor homepage."
+      };
+    }
+  },
+  lonelyplanet: {
+    key: "lonelyplanet",
+    name: "Lonely Planet",
+    domain: "www.lonelyplanet.com",
+    homepage: "https://www.lonelyplanet.com/",
+    buildSearch({ destination, area }) {
+      const loc = destination || area || "";
+      return {
+        siteName: loc ? `Lonely Planet (${loc})` : "Lonely Planet",
+        url: loc ? `https://www.lonelyplanet.com/search?q=${encodeURIComponent(loc)}` : "https://www.lonelyplanet.com/",
+        searchExecutedDirectly: Boolean(loc),
+        automationMode: loc ? "url_search_initiated" : "homepage_form_assist",
+        limitationNote: null
+      };
+    }
+  }
+};
+
 function detectNamedProviders(userMsg = "", kind = "flight") {
   const low = String(userMsg || "").toLowerCase();
   const matched = [];
@@ -346,34 +426,55 @@ function detectNamedProviders(userMsg = "", kind = "flight") {
     if (/\bbooking\.com\b|\b(?:on|open|visit|from|use)\s+booking\b/.test(low)) matched.push("booking");
     if (/\bagoda\b/.test(low)) matched.push("agoda");
     if (/\bmakemytrip\b|\bmmt\b/.test(low)) matched.push("makemytrip");
+  } else if (kind === "itinerary") {
+    if (/\bwikivoyage\b/.test(low)) matched.push("wikivoyage");
+    if (/\btripadvisor\b/.test(low)) matched.push("tripadvisor");
+    if (/\blonely\s*planet\b/.test(low)) matched.push("lonelyplanet");
   }
   return matched;
 }
 
+function buildExecutionStages(built) {
+  const isGuide = built.automationMode === "direct_destination_guide";
+  const isUrlInit = built.searchExecutedDirectly && !isGuide;
+  return {
+    websiteOpening: "pending_tile_open",
+    fieldPopulation: isUrlInit ? "via_url_parameters" : isGuide ? "not_needed" : "dom_assist_pending",
+    searchExecution: isUrlInit ? "url_search_initiated" : isGuide ? "direct_guide_requested" : "manual_user_required",
+    resultExtraction: "pending_page_load"
+  };
+}
+
 /**
- * Builds direct verified provider actions (1 or more tiles) for flight or hotel requests.
+ * Builds direct verified provider actions (1 or more tiles) for flight, hotel, or itinerary requests.
  * NEVER uses generic Google or Bing search!
  */
 function buildDirectTravelProviders({ kind, userMsg = "", siteName = "", origin = "", destination = "", area = "", isoDate = "", isoReturnDate = "", guests = "" }) {
-  const catalog = kind === "flight" ? FLIGHT_PROVIDERS : kind === "hotel" ? HOTEL_PROVIDERS : null;
+  const catalog =
+    kind === "flight"
+      ? FLIGHT_PROVIDERS
+      : kind === "hotel"
+      ? HOTEL_PROVIDERS
+      : kind === "itinerary"
+      ? ITINERARY_PROVIDERS
+      : null;
   if (!catalog) return null;
 
   const named = detectNamedProviders(`${userMsg} ${siteName}`, kind);
-  const wantsMultiple = /\b(websites|sites|providers|platforms|portals|options)\b/i.test(userMsg) || named.length > 1;
+  const wantsMultiple = /\b(websites|sites|providers|platforms|portals|options|guides|sources)\b/i.test(userMsg) || named.length > 1;
 
   let chosenKeys = [];
   if (named.length > 0) {
     chosenKeys = [...named];
-    // If user named a homepage-only provider (e.g. IndiGo) AND asked for multiple websites, add a live executable comparator too
     if (wantsMultiple && chosenKeys.length === 1 && kind === "flight") {
       chosenKeys.push(chosenKeys[0] === "makemytrip" ? "cleartrip" : "makemytrip");
     }
   } else if (kind === "flight") {
-    // Default verified direct flight-booking providers (both execute searches directly via official booking URLs!)
     chosenKeys = ["makemytrip", "cleartrip"];
   } else if (kind === "hotel") {
-    // Default verified direct hotel-booking providers (both execute searches directly via official booking URLs!)
     chosenKeys = ["booking", "agoda"];
+  } else if (kind === "itinerary") {
+    chosenKeys = ["wikivoyage", "tripadvisor"];
   }
 
   const sites = [];
@@ -381,12 +482,15 @@ function buildDirectTravelProviders({ kind, userMsg = "", siteName = "", origin 
     const provider = catalog[key];
     if (!provider) continue;
     const built = provider.buildSearch({ origin, destination, area, isoDate, isoReturnDate, guests });
+    const normalizedMode = built.automationMode === "url_search_executed" ? "url_search_initiated" : built.automationMode;
     sites.push({
       providerKey: provider.key,
       providerName: provider.name,
       domain: provider.domain,
       verified: true,
-      ...built
+      ...built,
+      automationMode: normalizedMode,
+      executionStages: buildExecutionStages({ ...built, automationMode: normalizedMode })
     });
   }
 
@@ -398,6 +502,7 @@ module.exports = {
   resolveIata,
   FLIGHT_PROVIDERS,
   HOTEL_PROVIDERS,
+  ITINERARY_PROVIDERS,
   detectNamedProviders,
   buildDirectTravelProviders
 };
