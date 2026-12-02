@@ -12,9 +12,18 @@
 
 const { analyzeWorkspace, callGeminiJson, isMockMode, taskContextStore } = require("./gemini");
 const { buildDirectTravelProviders } = require("./travelProviders");
+const { extractStructuredTravelItems, parseShortlistOrSelectionCommand } = require("./travelExtractor");
+const { computeTravelDistance } = require("./geoService");
 
-// Curated registry of verified official homepages across airlines, travel, shopping, and general sites
-// (Generic across domains — never falls back to Google when a user explicitly names a website!)
+// Curated registry of verified official homepages + deep-seated search URL builders
+// (Takes the user directly to live search results on the official site — never falls back to Google!)
+const slugifyDash = (q) =>
+  String(q || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, " ")
+    .trim()
+    .replace(/\s+/g, "-");
+
 const OFFICIAL_SITE_REGISTRY = {
   indigo: { name: "IndiGo", url: "https://www.goindigo.in/" },
   goindigo: { name: "IndiGo", url: "https://www.goindigo.in/" },
@@ -33,20 +42,31 @@ const OFFICIAL_SITE_REGISTRY = {
   booking: { name: "Booking.com", url: "https://www.booking.com/" },
   "booking.com": { name: "Booking.com", url: "https://www.booking.com/" },
   agoda: { name: "Agoda", url: "https://www.agoda.com/" },
-  airbnb: { name: "Airbnb", url: "https://www.airbnb.co.in/" },
+  airbnb: { name: "Airbnb", url: "https://www.airbnb.co.in/", buildSearchUrl: (q) => `https://www.airbnb.co.in/s/${encodeURIComponent(q)}/homes` },
   expedia: { name: "Expedia", url: "https://www.expedia.co.in/" },
   irctc: { name: "IRCTC", url: "https://www.irctc.co.in/nget/train-search" },
   redbus: { name: "redBus", url: "https://www.redbus.in/" },
-  tripadvisor: { name: "Tripadvisor", url: "https://www.tripadvisor.in/" },
-  amazon: { name: "Amazon India", url: "https://www.amazon.in/" },
-  flipkart: { name: "Flipkart", url: "https://www.flipkart.com/" },
-  lenovo: { name: "Lenovo", url: "https://www.lenovo.com/" },
-  linkedin: { name: "LinkedIn", url: "https://www.linkedin.com/" },
-  github: { name: "GitHub", url: "https://github.com/" },
-  youtube: { name: "YouTube", url: "https://www.youtube.com/" },
-  wikipedia: { name: "Wikipedia", url: "https://en.wikipedia.org/" },
-  notebookcheck: { name: "NotebookCheck", url: "https://www.notebookcheck.net/" },
-  rtings: { name: "RTINGS", url: "https://www.rtings.com/" }
+  tripadvisor: { name: "Tripadvisor", url: "https://www.tripadvisor.in/", buildSearchUrl: (q) => `https://www.tripadvisor.in/Search?q=${encodeURIComponent(q)}` },
+  myntra: { name: "Myntra", url: "https://www.myntra.com/", buildSearchUrl: (q) => `https://www.myntra.com/${encodeURIComponent(slugifyDash(q))}` },
+  ajio: { name: "AJIO", url: "https://www.ajio.com/", buildSearchUrl: (q) => `https://www.ajio.com/search/?text=${encodeURIComponent(q)}` },
+  nykaa: { name: "Nykaa", url: "https://www.nykaa.com/", buildSearchUrl: (q) => `https://www.nykaa.com/search/result/?q=${encodeURIComponent(q)}` },
+  meesho: { name: "Meesho", url: "https://www.meesho.com/", buildSearchUrl: (q) => `https://www.meesho.com/search?q=${encodeURIComponent(q)}` },
+  croma: { name: "Croma", url: "https://www.croma.com/", buildSearchUrl: (q) => `https://www.croma.com/searchB?q=${encodeURIComponent(q)}%3Arelevance` },
+  amazon: { name: "Amazon India", url: "https://www.amazon.in/", buildSearchUrl: (q) => `https://www.amazon.in/s?k=${encodeURIComponent(q)}` },
+  flipkart: { name: "Flipkart", url: "https://www.flipkart.com/", buildSearchUrl: (q) => `https://www.flipkart.com/search?q=${encodeURIComponent(q)}` },
+  zomato: { name: "Zomato", url: "https://www.zomato.com/", buildSearchUrl: (q) => `https://www.zomato.com/search?q=${encodeURIComponent(q)}` },
+  swiggy: { name: "Swiggy", url: "https://www.swiggy.com/", buildSearchUrl: (q) => `https://www.swiggy.com/search?query=${encodeURIComponent(q)}` },
+  bigbasket: { name: "BigBasket", url: "https://www.bigbasket.com/", buildSearchUrl: (q) => `https://www.bigbasket.com/ps/?q=${encodeURIComponent(q)}` },
+  blinkit: { name: "Blinkit", url: "https://blinkit.com/", buildSearchUrl: (q) => `https://blinkit.com/s/?q=${encodeURIComponent(q)}` },
+  zepto: { name: "Zepto", url: "https://www.zeptonow.com/", buildSearchUrl: (q) => `https://www.zeptonow.com/search?query=${encodeURIComponent(q)}` },
+  lenovo: { name: "Lenovo", url: "https://www.lenovo.com/in/en/", buildSearchUrl: (q) => `https://www.lenovo.com/in/en/search?fq=&text=${encodeURIComponent(q)}` },
+  linkedin: { name: "LinkedIn", url: "https://www.linkedin.com/", buildSearchUrl: (q) => /\b(job|jobs|intern|internship|engineer|developer|role)\b/i.test(q) ? `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(q)}` : `https://www.linkedin.com/search/results/all/?keywords=${encodeURIComponent(q)}` },
+  github: { name: "GitHub", url: "https://github.com/", buildSearchUrl: (q) => `https://github.com/search?q=${encodeURIComponent(q)}` },
+  youtube: { name: "YouTube", url: "https://www.youtube.com/", buildSearchUrl: (q) => `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}` },
+  reddit: { name: "Reddit", url: "https://www.reddit.com/", buildSearchUrl: (q) => `https://www.reddit.com/search/?q=${encodeURIComponent(q)}` },
+  wikipedia: { name: "Wikipedia", url: "https://en.wikipedia.org/", buildSearchUrl: (q) => `https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(q)}` },
+  notebookcheck: { name: "NotebookCheck", url: "https://www.notebookcheck.net/", buildSearchUrl: (q) => `https://www.notebookcheck.net/index.php?id=search&q=${encodeURIComponent(q)}` },
+  rtings: { name: "RTINGS", url: "https://www.rtings.com/", buildSearchUrl: (q) => `https://www.rtings.com/search?q=${encodeURIComponent(q)}` }
 };
 
 function lookupOfficialRegistry(siteName = "") {
@@ -231,14 +251,14 @@ function detectTripPlanningObjective(userMsg = "", existingParams = {}) {
   if (isDirectSiteOrSearchCommand) return null;
 
   const isTripStatement =
-    /\b(plan(?:ning)?\s+(?:a\s+)?(?:trip|vacation|holiday|travel|getaway)|going\s+(?:on\s+a\s+)?trip|trip\s+from|travel(?:ling|ing)?\s+(?:from|to)|my\s+(?:return|departure|check-?in|check-?out)\s+date|staying\s+in|visiting)\b/i.test(msg);
+    /\b(plan(?:ning)?\s+(?:a\s+)?(?:trip|vacation|holiday|travel|getaway)|going\s+(?:on\s+a\s+)?trip|trip\s+from|travel(?:ling|ing)?\s+(?:from|to)|my\s+(?:return|departure|check-?in|check-?out)\s+date|staying\s+in|visiting|change\s+(?:my\s+|our\s+|the\s+)?destination\s+to|let'?s\s+go\s+to\s+.+\s+instead|switch\s+(?:destination|trip)\s+to)\b/i.test(msg);
   if (!isTripStatement) return null;
 
   const fromTo = msg.match(
-    /\bfrom\s+([A-Za-z][A-Za-z\s]{1,26}?)\s+to\s+([A-Za-z][A-Za-z\s]{1,26}?)(?=\s+(?:from|on|for|between|starting|in|,|\.|$))/i
+    /\bfrom\s+([A-Za-z][A-Za-z\s]{1,26}?)\s+to\s+([A-Za-z][A-Za-z\s]{1,26}?)(?=\s+(?:from|on|for|between|starting|in)|,|\.|$)/i
   );
   const toOnly = !fromTo
-    ? msg.match(/\b(?:trip|travel(?:ling|ing)?|vacation|holiday|visiting|going)\s+(?:to|in)\s+([A-Za-z][A-Za-z\s]{1,26}?)(?=\s+(?:from|on|for|between|starting|,|\.|$))/i)
+    ? msg.match(/\b(?:destination\s+to|switch\s+(?:destination|trip)\s+to|go\s+to|trip\s+to|travel(?:ling|ing)?\s+to|vacation\s+to|holiday\s+to|visiting)\s+([A-Za-z][A-Za-z\s]{1,26}?)(?=\s+(?:instead|from|on|for|between|starting)|,|\.|$)/i)
     : null;
 
   const dates = parseDateRangeFromText(msg);
@@ -353,21 +373,34 @@ function deterministicExplicitSiteParse(userMsg = "", existingParams = {}) {
   const msg = String(userMsg || "").trim();
   const wantsFlights = /\b(flights?|fly|airfare)\b/i.test(msg) && /\b(show|find|search|open|check|look\s+for|get)\b/i.test(msg);
   const wantsHotels = /\b(hotels?|stays?|resorts?|accommodations?|rooms?)\b/i.test(msg) && /\b(show|find|search|open|check|look\s+for|get)\b/i.test(msg);
+  const wantsItinerary =
+    /\b(places?\s+to\s+visit|things?\s+to\s+do|attractions?|sightseeing|tourist\s+spots?|itinerary\s+(?:ideas|places)|wikivoyage|tripadvisor|lonely\s*planet)\b/i.test(msg) &&
+    /\b(show|find|search|open|suggest|explore|discover|get|recommend|interesting|best)\b/i.test(msg);
 
   const cmdMatch = msg.match(
     /^(?:please\s+)?(?:open|go\s+to|launch|visit|load|show\s+me\s+on)\s+([A-Za-z0-9.\-]+(?:\s+(?:air|india|flights|hotels|com))?)\b/i
   );
-  const candidate = cmdMatch ? cmdMatch[1].trim() : "";
+  const onSiteMatch = !cmdMatch
+    ? msg.match(/\b(?:on|in|at|from)\s+(myntra|ajio|nykaa|meesho|croma|amazon|flipkart|zomato|swiggy|bigbasket|blinkit|zepto|youtube|github|reddit|wikipedia|linkedin|lenovo|airbnb|tripadvisor|indigo|makemytrip|cleartrip|goibibo|booking(?:\.com)?|agoda)\b/i)
+    : null;
+  const candidate = cmdMatch ? cmdMatch[1].trim() : onSiteMatch ? onSiteMatch[1].trim() : "";
   const reg = candidate ? lookupOfficialRegistry(candidate) : null;
 
-  if (!reg && !wantsFlights && !wantsHotels) return null;
+  if (!reg && !wantsFlights && !wantsHotels && !wantsItinerary) return null;
 
   const fromTo = msg.match(/\bfrom\s+([A-Za-z\s]{2,28}?)\s+to\s+([A-Za-z\s]{2,28}?)(?=\s+(?:on|for|in|starting|departing|,|$))/i);
-  const inCity = msg.match(/\b(?:in|at|near)\s+([A-Za-z][A-Za-z\s]{1,28}?)(?=\s+(?:on|for|from|starting|check|under|,|$))/i);
+  const inCity = msg.match(/\b(?:in|at|near|around)\s+([A-Za-z][A-Za-z\s]{1,28}?)(?=\s+(?:on|for|from|starting|check|under|,|\.|$))/i);
   const dateMatch = msg.match(
     /\b(?:on|for|departing|from)\s+((?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:,?\s*\d{4})?|\d{4}-\d{2}-\d{2})/i
   );
-  const searchFor = msg.match(/\b(?:search(?:\s+for)?|find|look\s+up|show\s+me)\s+(.+)$/i);
+  const searchFor = msg.match(/\b(?:search(?:\s+for)?|find|look\s+up|show\s+me|buy|shop(?:\s+for)?)\s+(.+)$/i);
+  const rawQuery = searchFor
+    ? searchFor[1]
+        .replace(/\b(?:on|in|at|from)\s+(myntra|ajio|nykaa|meesho|croma|amazon|flipkart|zomato|swiggy|bigbasket|blinkit|zepto|youtube|github|reddit|wikipedia|linkedin|lenovo|airbnb|tripadvisor)\b.*$/i, "")
+        .replace(/^(?:for|some|me)\s+/i, "")
+        .trim()
+        .slice(0, 100)
+    : null;
 
   const origin = fromTo ? fromTo[1].trim() : existingParams.origin || null;
   const destination = fromTo ? fromTo[2].trim() : inCity ? inCity[1].trim() : existingParams.destination || null;
@@ -375,35 +408,43 @@ function deterministicExplicitSiteParse(userMsg = "", existingParams = {}) {
 
   return {
     isExplicitSiteRequest: true,
-    travelKind: wantsFlights ? "flight" : wantsHotels ? "hotel" : "general",
-    siteName: reg ? reg.name : wantsFlights ? "Google Flights" : wantsHotels ? "Booking.com" : candidate,
-    officialHomepageUrl: reg ? reg.url : wantsFlights ? "https://www.google.com/travel/flights" : wantsHotels ? "https://www.booking.com/" : null,
+    travelKind: wantsFlights ? "flight" : wantsHotels ? "hotel" : wantsItinerary ? "itinerary" : "general",
+    siteName: reg ? reg.name : candidate || null,
+    officialHomepageUrl: reg ? reg.url : null,
     searchParams: {
       origin,
       destination,
       date,
       returnDate: existingParams.returnDate || null,
       guests: null,
-      query: !wantsFlights && !wantsHotels && !fromTo && searchFor ? searchFor[1].trim().slice(0, 100) : null
+      query: !wantsFlights && !wantsHotels && !wantsItinerary && !fromTo && rawQuery ? rawQuery : null
     }
   };
 }
 
 async function detectExplicitSiteInstruction(userMsg = "", existingParams = {}) {
   const msg = String(userMsg || "").trim();
+  const looksLikeItinerary =
+    /\b(places?\s+to\s+visit|things?\s+to\s+do|attractions?|sightseeing|tourist\s+spots?|wikivoyage|tripadvisor|lonely\s*planet)\b/i.test(msg) &&
+    /\b(show|find|search|open|suggest|explore|discover|get|recommend|interesting|best)\b/i.test(msg);
   const looksLikeActionableSearch =
-    /\b(open|go\s+to|visit|launch|load|pull\s+up|show\s+me|find|search(?:\s+for)?)\b/i.test(msg) &&
-    (/\b(flights?|hotels?|stays?|resorts?|indigo|makemytrip|booking|agoda|airbnb|skyscanner|goibibo|cleartrip|air\s*india|akasa|spicejet|irctc|redbus|amazon|flipkart|github|linkedin|youtube|lenovo)\b/i.test(msg) ||
-      /^(?:please\s+)?(?:open|go\s+to|visit|launch|load)\s+[A-Za-z0-9.\-]+/i.test(msg));
+    looksLikeItinerary ||
+    (/\b(open|go\s+to|visit|launch|load|pull\s+up|show\s+me|find|search(?:\s+for)?|shop(?:\s+for)?|buy)\b/i.test(msg) &&
+      (/\b(flights?|hotels?|stays?|resorts?|indigo|makemytrip|booking|agoda|airbnb|skyscanner|goibibo|cleartrip|air\s*india|akasa|spicejet|irctc|redbus|myntra|ajio|nykaa|meesho|croma|zomato|swiggy|bigbasket|blinkit|zepto|amazon|flipkart|github|linkedin|youtube|reddit|wikipedia|lenovo)\b/i.test(msg) ||
+        /^(?:please\s+)?(?:open|go\s+to|visit|launch|load)\s+[A-Za-z0-9.\-]+/i.test(msg)));
   if (!looksLikeActionableSearch) return null;
 
   let parsed = null;
-  if (!isMockMode()) {
+  // Use fast deterministic parsing directly for clear itinerary requests so we never misclassify them
+  if (looksLikeItinerary) {
+    parsed = deterministicExplicitSiteParse(msg, existingParams);
+  }
+  if (!parsed && !isMockMode()) {
     try {
       const res = await callGeminiJson(
         EXPLICIT_SITE_INTENT_PROMPT,
         JSON.stringify({ userMessage: msg, existingTripParams: existingParams }),
-        `explicit-site-v2:${msg.toLowerCase().slice(0, 120)}:${existingParams.destination || ""}:${existingParams.departureDate || ""}`,
+        `explicit-site-v3:${msg.toLowerCase().slice(0, 120)}:${existingParams.destination || ""}:${existingParams.departureDate || ""}`,
         { temperature: 0.05, timeoutMs: 6500 }
       );
       if (res && res.data && res.data.isExplicitSiteRequest) {
@@ -425,15 +466,17 @@ async function detectExplicitSiteInstruction(userMsg = "", existingParams = {}) 
     }
   }
   // Inherit ongoing trip origin, destination & dates when continuing the same trip
-  if (parsed.travelKind === "flight" || parsed.travelKind === "hotel") {
+  if (parsed.travelKind === "flight" || parsed.travelKind === "hotel" || parsed.travelKind === "itinerary") {
     if (parsed.travelKind === "flight" && !cleanParams.origin && existingParams.origin) {
       cleanParams.origin = existingParams.origin;
     }
     if (!cleanParams.destination && existingParams.destination) cleanParams.destination = existingParams.destination;
-    if (!cleanParams.date && (existingParams.departureDate || existingParams.date)) {
-      cleanParams.date = existingParams.departureDate || existingParams.date;
+    if (parsed.travelKind !== "itinerary") {
+      if (!cleanParams.date && (existingParams.departureDate || existingParams.date)) {
+        cleanParams.date = existingParams.departureDate || existingParams.date;
+      }
+      if (!cleanParams.returnDate && existingParams.returnDate) cleanParams.returnDate = existingParams.returnDate;
     }
-    if (!cleanParams.returnDate && existingParams.returnDate) cleanParams.returnDate = existingParams.returnDate;
   }
 
   const isoDate = parseDateToIso(cleanParams.date);
@@ -444,8 +487,8 @@ async function detectExplicitSiteInstruction(userMsg = "", existingParams = {}) 
     provisionalCheckout = true;
   }
 
-  // Stage 2: Build verified direct flight/hotel booking providers (NO generic Google/Bing fallback!)
-  if (parsed.travelKind === "flight" || parsed.travelKind === "hotel") {
+  // Stage 3: Build verified direct flight, hotel, or itinerary providers (NO generic Google/Bing fallback!)
+  if (parsed.travelKind === "flight" || parsed.travelKind === "hotel" || parsed.travelKind === "itinerary") {
     const areaRequestedButUnknown =
       parsed.travelKind === "hotel" &&
       /\b(area\s+we\s+are\s+visiting|area\s+we'?re\s+visiting|near\s+the\s+area|neighbourhood|neighborhood|nearby)\b/i.test(msg) &&
@@ -464,7 +507,15 @@ async function detectExplicitSiteInstruction(userMsg = "", existingParams = {}) 
     });
 
     if (directSites && directSites.length > 0) {
-      const primary = directSites[0];
+      // Open 1 primary heavy booking site immediately (keeps Chrome fast & responsive!),
+      // and surface additional verified providers as 1-click "+ Open" alternatives unless user explicitly named multiple sites.
+      const explicitlyNamedMultiple =
+        directSites.length > 1 &&
+        /\b(and|both|compare|all)\b/i.test(msg) &&
+        directSites.filter((s) => msg.toLowerCase().includes(s.providerKey)).length >= 2;
+      const openNowSites = explicitlyNamedMultiple ? directSites : [directSites[0]];
+      const altSites = explicitlyNamedMultiple ? [] : directSites.slice(1);
+      const primary = openNowSites[0];
       return {
         isExplicitSiteRequest: true,
         travelKind: parsed.travelKind,
@@ -472,7 +523,8 @@ async function detectExplicitSiteInstruction(userMsg = "", existingParams = {}) 
         siteName: primary.siteName,
         url: primary.url,
         searchExecutedDirectly: primary.searchExecutedDirectly,
-        sites: directSites,
+        sites: openNowSites,
+        altSites,
         areaRequestedButUnknown,
         provisionalCheckout,
         isoDate,
@@ -487,9 +539,15 @@ async function detectExplicitSiteInstruction(userMsg = "", existingParams = {}) 
     }
   }
 
-  // General explicit website opening (non-travel or missing flight/hotel route details)
+  // General explicit website opening — use verified DEEP-SEATED search URL whenever supported (e.g., Myntra, Flipkart, Amazon, YouTube)!
   const regHit = lookupOfficialRegistry(parsed.siteName) || lookupOfficialRegistry(parsed.officialHomepageUrl);
-  const targetUrl = regHit ? regHit.url : parsed.officialHomepageUrl;
+  const deepSearchQuery = cleanParams.query || "";
+  const canDeepSearch = Boolean(regHit && typeof regHit.buildSearchUrl === "function" && deepSearchQuery);
+  const targetUrl = canDeepSearch
+    ? regHit.buildSearchUrl(deepSearchQuery)
+    : regHit
+    ? regHit.url
+    : parsed.officialHomepageUrl;
   const displayName = regHit ? regHit.name : String(parsed.siteName || "").trim();
 
   if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
@@ -526,9 +584,9 @@ async function detectExplicitSiteInstruction(userMsg = "", existingParams = {}) 
     isExplicitSiteRequest: true,
     travelKind: parsed.travelKind || "general",
     verified,
-    siteName: displayName,
+    siteName: canDeepSearch ? `${displayName} (${deepSearchQuery})` : displayName,
     url: verified ? targetUrl : null,
-    searchExecutedDirectly: false,
+    searchExecutedDirectly: canDeepSearch,
     reason: verified ? null : `Could not verify official domain "${targetUrl}" (${verifyReason || "unreachable"}).`,
     searchParams: cleanParams
   };
@@ -697,13 +755,19 @@ async function handleGoalConversation({ message = "", tiles = [], taskId = null,
     };
   }
 
-  // Reuse existing active task context if available so multi-stage trips stay linked as ONE task!
+  // Reuse existing active task context ONLY when explicitly linked by taskId OR when the message
+  // belongs to the same domain (prevents unrelated queries like "compare laptops" from hijacking a travel task!)
   let existingCtx = taskId ? taskContextStore.getById(taskId) : null;
-  if (!existingCtx) {
+  const looksTravelRelated = /\b(trip|travel|flight|flights|hotel|hotels|resort|stay|stays|check-?in|check-?out|airport|itinerary|places\s+to\s+visit|attractions?|sightseeing|indigo|makemytrip|cleartrip|goibibo|booking|agoda|return\s+date|departure|area|neighbourhood|neighborhood)\b/i.test(userMsg);
+  if (!existingCtx && looksTravelRelated) {
+    existingCtx = taskContextStore.getActiveTravelTask(null);
+  }
+  if (!existingCtx && !looksTravelRelated) {
     const allTasks = taskContextStore.getAllStates();
-    if (allTasks.length > 0 && Date.now() - allTasks[0].updatedAt < 30 * 60 * 1000) {
-      existingCtx = allTasks[0];
-    }
+    const recentNonTravel = allTasks.find(
+      (t) => t.structuredState?.domain !== "travel" && Date.now() - t.updatedAt < 30 * 60 * 1000
+    );
+    if (recentNonTravel) existingCtx = recentNonTravel;
   }
   const existingParams = existingCtx?.structuredState?.parameters || {};
 
@@ -713,13 +777,28 @@ async function handleGoalConversation({ message = "", tiles = [], taskId = null,
   const tripIntake = detectTripPlanningObjective(userMsg, existingParams);
   if (tripIntake && tripIntake.isTripObjective) {
     let ctx = existingCtx;
-    // Start a fresh trip task if no active task exists OR if user explicitly starts a brand-new different destination
+    // Detect destination change cascade BEFORE overwriting destination!
+    let destinationCascadeWarning = "";
+    const prevDest = ctx?.structuredState?.parameters?.destination || null;
+    const prevHotel = ctx?.structuredState?.hotels?.selected || null;
+    const prevHotelLoc = prevHotel ? (prevHotel.area || prevDest || "") : "";
     if (
-      !ctx ||
-      (ctx.structuredState?.parameters?.destination &&
-        tripIntake.destination &&
-        ctx.structuredState.parameters.destination.toLowerCase() !== tripIntake.destination.toLowerCase())
+      ctx &&
+      tripIntake.destination &&
+      prevHotel &&
+      prevHotelLoc &&
+      prevHotelLoc.toLowerCase() !== tripIntake.destination.toLowerCase() &&
+      !prevHotelLoc.toLowerCase().includes(tripIntake.destination.toLowerCase())
     ) {
+      const verb = prevHotel.booked ? "booked" : "selected";
+      destinationCascadeWarning =
+        `\n\n⚠️ **Destination-Change Conflict:** You previously ${verb} **${prevHotel.label}** in **${prevHotelLoc}**. ` +
+        `Since you're changing your trip to **${tripIntake.destination}**, consider **cancelling or modifying your ${prevHotelLoc} hotel booking** (check the free-cancellation window) before booking a new stay in ${tripIntake.destination}.`;
+      taskContextStore.mergeStructuredState(ctx.taskId, {
+        unresolvedConstraints: [`Cancel or modify ${prevHotel.label} (${prevHotelLoc}) after switching destination to ${tripIntake.destination}`],
+        unverified: [`Cancellation status of ${prevHotel.label} (${prevHotelLoc})`]
+      });
+    } else if (!ctx) {
       ctx = taskContextStore.createConversationalTask(userMsg);
     }
 
@@ -785,7 +864,7 @@ async function handleGoalConversation({ message = "", tiles = [], taskId = null,
     const reply =
       `Got it — I've saved this as one ongoing trip plan so you won't need to repeat your route or dates across websites.\n\n` +
       `**Confirmed trip details:**\n${confirmedLines.join("\n")}\n\n` +
-      `**Still to establish:**\n${missingLines.join("\n")}\n\n` +
+      `**Still to establish:**\n${missingLines.join("\n")}${destinationCascadeWarning}\n\n` +
       `Ready when you are — tell me to open flight-booking websites, hotel-booking websites, or research places to visit.`;
 
     const quickReplies = [];
@@ -809,6 +888,121 @@ async function handleGoalConversation({ message = "", tiles = [], taskId = null,
       quickReplies,
       proposedSources: [],
       browserAction: null,
+      taskContext: taskContextStore.getPromptSummary(ctx),
+      analysis: null
+    };
+  }
+
+  // ==========================================================================
+  // STAGE 4: NATURAL-LANGUAGE SHORTLISTING, SELECTION & REPLACEMENT (WITH PROVENANCE)
+  // ==========================================================================
+  const extractedItems = extractStructuredTravelItems(tiles);
+  const selCmd = parseShortlistOrSelectionCommand(userMsg, extractedItems);
+  if (selCmd && selCmd.matched) {
+    let ctx = existingCtx || taskContextStore.getActiveTravelTask(taskId) || taskContextStore.createConversationalTask(userMsg);
+    taskContextStore.appendConversationTurn(ctx.taskId, "user", userMsg);
+
+    if (selCmd.category === "itinerary" && selCmd.item) {
+      const saved = taskContextStore.upsertItineraryItem(ctx.taskId, selCmd.item);
+      const timingNote = [saved.plannedDate, saved.plannedTime].filter(Boolean).join(" at ");
+      const hoursNote = saved.visitingHours ? `\n• Visiting hours: ${saved.visitingHours}` : "";
+      const closedNote = saved.closedDays?.length ? `\n• Closed: ${saved.closedDays.join(", ")}` : "";
+
+      // Stage 5: Verified geographic distance from selected hotel to this attraction
+      let geoNote = "";
+      const selHotel = ctx.structuredState?.hotels?.selected;
+      const destHint = ctx.structuredState?.parameters?.destination || "";
+      if (selHotel && (selHotel.area || selHotel.name)) {
+        const hotelPlace = selHotel.area || selHotel.name;
+        const attrPlace = saved.area ? `${saved.name}, ${saved.area}` : saved.name;
+        const geo = await computeTravelDistance(hotelPlace, attrPlace, { contextHint: destHint }).catch(() => ({
+          ok: false,
+          method: "unverified"
+        }));
+        taskContextStore.setGeoCacheEntry(ctx.taskId, `${hotelPlace}|${saved.name}`, geo);
+        if (geo.method === "driving_osrm") {
+          const farFlag = geo.distanceKm >= 30 || geo.durationMin >= 50 ? " ⚠️ _(long transit — factor into your daily schedule)_" : "";
+          geoNote = `\n• Distance from **${selHotel.name}** (${hotelPlace}): **${geo.distanceKm} km driving (~${geo.durationMin} min)** [straight-line: ${geo.straightLineKm} km, via OpenStreetMap/OSRM].${farFlag}`;
+        } else if (geo.method === "straight_line_haversine") {
+          geoNote = `\n• Distance from **${selHotel.name}**: ~${geo.straightLineKm} km straight-line _(road driving time unverified)_.`;
+        } else {
+          geoNote = `\n• Distance from **${selHotel.name}**: unverified (could not resolve coordinates).`;
+        }
+      }
+
+      const reply =
+        `Added **${saved.name}** to your trip itinerary.${timingNote ? ` (Planned: ${timingNote})` : ""}\n` +
+        `• Source: ${saved.sourceTitle}${hoursNote}${closedNote}${geoNote}`;
+      taskContextStore.appendConversationTurn(ctx.taskId, "assistant", reply);
+      return {
+        ok: true,
+        flow: "trip_selection",
+        mode: "itinerary_added",
+        taskId: ctx.taskId,
+        reply,
+        hypothesis: ctx.userCorrectedGoal || ctx.hypothesis,
+        quickReplies: ["Check flight, hotel, and itinerary compatibility"],
+        proposedSources: [],
+        browserAction: null,
+        taskContext: taskContextStore.getPromptSummary(ctx),
+        analysis: null
+      };
+    }
+
+    const res = taskContextStore.upsertTripOption(ctx.taskId, selCmd.category, selCmd.option, { select: selCmd.select });
+    const opt = res.option;
+    const actionVerb = res.changeEvent
+      ? `Replaced your selected ${selCmd.category} (**${res.changeEvent.prevLabel}** → **${res.changeEvent.nextLabel}**)`
+      : selCmd.booked
+      ? `Saved your booked ${selCmd.category}: **${opt.label}**`
+      : selCmd.select
+      ? `Selected **${opt.label}** as your ${selCmd.category}`
+      : `Shortlisted **${opt.label}** for your trip`;
+
+    const details = [];
+    if (selCmd.category === "flight") {
+      if (opt.departTime) details.push(`• Departure: ${opt.departTime}`);
+      if (opt.arriveTime) details.push(`• Arrival: ${opt.arriveTime}`);
+      if (opt.returnDepartTime) details.push(`• Return departure: ${opt.returnDepartTime}`);
+      if (opt.price) details.push(`• Price: ${opt.price}`);
+    } else if (selCmd.category === "hotel") {
+      if (opt.area) details.push(`• Area: ${opt.area}`);
+      if (opt.checkInTime) details.push(`• Check-in: ${opt.checkInTime}`);
+      if (opt.checkOutTime) details.push(`• Check-out: ${opt.checkOutTime}`);
+      if (opt.lateCheckInConfirmed === null) details.push(`• Late-night check-in policy: **unverified** (not stated in source)`);
+      if (opt.price) details.push(`• Price: ${opt.price}`);
+    }
+    details.push(`• Source: ${opt.sourceTitle} (${opt.sourceId})`);
+
+    const swapWarning = res.changeEvent
+      ? `\n\nSince your ${selCmd.category} changed, I can immediately re-check compatibility with the rest of your trip.`
+      : "";
+
+    const reply = `${actionVerb}.\n\n${details.join("\n")}${swapWarning}`;
+    const p = ctx.structuredState?.parameters || {};
+    const quickReplies = [];
+    if (selCmd.category === "flight" && p.destination && !ctx.structuredState?.hotels?.selected) {
+      quickReplies.push(`Open hotel-booking websites in ${p.destination}`);
+    }
+    if (ctx.structuredState?.flights?.selected && ctx.structuredState?.hotels?.selected) {
+      quickReplies.push("Check flight and hotel timing compatibility");
+    }
+    if (selCmd.category === "hotel" && p.destination) {
+      quickReplies.push(`Find interesting places to visit in ${p.destination}`);
+    }
+
+    taskContextStore.appendConversationTurn(ctx.taskId, "assistant", reply);
+    return {
+      ok: true,
+      flow: "trip_selection",
+      mode: res.changeEvent ? "option_replaced" : selCmd.select ? "option_selected" : "option_shortlisted",
+      taskId: ctx.taskId,
+      reply,
+      hypothesis: ctx.userCorrectedGoal || ctx.hypothesis,
+      quickReplies,
+      proposedSources: [],
+      browserAction: null,
+      changeEvent: res.changeEvent || null,
       taskContext: taskContextStore.getPromptSummary(ctx),
       analysis: null
     };
@@ -876,10 +1070,10 @@ async function handleGoalConversation({ message = "", tiles = [], taskId = null,
       }
     }
     taskContextStore.mergeStructuredState(ctx.taskId, {
-      domain: explicitSite.travelKind === "flight" || explicitSite.travelKind === "hotel" ? "travel" : undefined,
+      domain: ["flight", "hotel", "itinerary"].includes(explicitSite.travelKind) ? "travel" : undefined,
       facts: factsPatch
     });
-    if ((explicitSite.travelKind === "flight" || explicitSite.travelKind === "hotel") && sp.destination && !ctx.userConfirmed) {
+    if (["flight", "hotel", "itinerary"].includes(explicitSite.travelKind) && sp.destination && !ctx.userConfirmed) {
       ctx.hypothesis = `Trip: ${sp.origin ? `${sp.origin} → ` : ""}${sp.destination}${sp.isoDate ? ` (${sp.isoDate})` : ""}`;
     }
 
@@ -890,6 +1084,16 @@ async function handleGoalConversation({ message = "", tiles = [], taskId = null,
     if (explicitSite.officialAlt) {
       proposedSources.push(explicitSite.officialAlt);
     }
+    if (Array.isArray(explicitSite.altSites) && explicitSite.altSites.length > 0) {
+      for (const alt of explicitSite.altSites) {
+        proposedSources.push({
+          provider: alt.providerKey,
+          label: alt.siteName,
+          url: alt.url,
+          why: `Optional 2nd direct ${explicitSite.travelKind} provider — click Open only if you want to compare side-by-side.`
+        });
+      }
+    }
 
     const directSites = Array.isArray(explicitSite.sites) && explicitSite.sites.length > 0
       ? explicitSite.sites
@@ -899,16 +1103,31 @@ async function handleGoalConversation({ message = "", tiles = [], taskId = null,
           url: explicitSite.url,
           verified: true,
           searchExecutedDirectly: Boolean(explicitSite.searchExecutedDirectly),
-          automationMode: explicitSite.searchExecutedDirectly ? "url_search_executed" : hasParams ? "homepage_form_assist" : "open_only",
-          limitationNote: null
+          automationMode: explicitSite.searchExecutedDirectly ? "url_search_initiated" : hasParams ? "homepage_form_assist" : "open_only",
+          limitationNote: null,
+          executionStages: {
+            websiteOpening: "pending_tile_open",
+            fieldPopulation: explicitSite.searchExecutedDirectly ? "via_url_parameters" : hasParams ? "dom_assist_pending" : "not_needed",
+            searchExecution: explicitSite.searchExecutedDirectly ? "url_search_initiated" : "manual_user_required",
+            resultExtraction: "pending_page_load"
+          }
         }];
 
-    if (explicitSite.travelKind === "flight" || explicitSite.travelKind === "hotel") {
+    if (["flight", "hotel", "itinerary"].includes(explicitSite.travelKind)) {
+      const kindLabel =
+        explicitSite.travelKind === "itinerary"
+          ? "travel guide & attraction"
+          : `${explicitSite.travelKind}-booking`;
+
       const siteStatusLines = directSites.map((s) => {
-        if (s.searchExecutedDirectly) {
-          return `• **${s.siteName}** (${s.domain || "official"}) — search parameters applied & executed directly.`;
+        if (s.automationMode === "direct_destination_guide") {
+          return `• **${s.siteName}** (${s.domain || "official"}) — direct destination guide opening (result extraction starts once loaded).`;
         }
-        return `• **${s.siteName}** (${s.domain || "official"}) — opened official site with non-submitting field assist.${s.limitationNote ? ` _Note: ${s.limitationNote}_` : ""}`;
+        if (s.searchExecutedDirectly) {
+          const note = s.limitationNote ? ` _Note: ${s.limitationNote}_` : "";
+          return `• **${s.siteName}** (${s.domain || "official"}) — website opening with search parameters in URL (search initiated; live listings will be extracted once the page finishes loading).${note}`;
+        }
+        return `• **${s.siteName}** (${s.domain || "official"}) — website opened only (non-submitting field assist; manual confirmation required to execute search).${s.limitationNote ? ` _Note: ${s.limitationNote}_` : ""}`;
       });
 
       const dateNote = explicitSite.provisionalCheckout
@@ -916,20 +1135,27 @@ async function handleGoalConversation({ message = "", tiles = [], taskId = null,
         : "";
 
       const areaClarification = explicitSite.areaRequestedButUnknown
-        ? `\n\n**One quick question:** Which specific area or neighbourhood in ${sp.destination || "your destination"} do you prefer to stay near? I've opened ${sp.destination || "destination"}-wide results for now and can narrow them once you tell me.`
+        ? `\n\n**One quick question:** Which specific area or neighbourhood in ${sp.destination || "your destination"} do you prefer to stay near? I've opened ${sp.destination || "destination"}-wide pages for now and can narrow them once you tell me.`
         : "";
 
       reply =
-        `Opened ${directSites.length} direct ${explicitSite.travelKind}-booking website${directSites.length > 1 ? "s" : ""} as separate tiles:\n` +
+        `Opening ${directSites.length} direct ${kindLabel} website${directSites.length > 1 ? "s" : ""} as separate tiles:\n` +
         `${siteStatusLines.join("\n")}\n\n` +
         `Trip context carried forward:\n${paramPairs.map((p) => `• ${p}`).join("\n")}${dateNote}${areaClarification}\n\n` +
-        `Review the live listings in the tiles — MirrorCanvas will never book or pay without your explicit approval.`;
+        `Once the tiles finish loading, MirrorCanvas will extract visible options into your trip context — and will never book or pay without your explicit approval.`;
 
       if (explicitSite.travelKind === "flight" && sp.destination) {
         quickReplies.push(`Open hotel-booking websites in ${sp.destination}`);
-      } else if (explicitSite.travelKind === "hotel") {
+      } else if (explicitSite.travelKind === "hotel" && sp.destination) {
+        quickReplies.push(`Find interesting places to visit in ${sp.destination}`);
         quickReplies.push("Check flight and hotel timing compatibility");
+      } else if (explicitSite.travelKind === "itinerary") {
+        quickReplies.push("Check flight, hotel, and itinerary compatibility");
       }
+    } else if (explicitSite.searchExecutedDirectly && hasParams) {
+      reply = `Opening **${explicitSite.siteName}** directly to the search results page (${explicitSite.url}).\n\nSearch parameters applied via direct URL:\n${paramPairs
+        .map((p) => `• ${p}`)
+        .join("\n")}`;
     } else if (hasParams) {
       reply = `Opening **${explicitSite.siteName}** (${explicitSite.url}) as a new tile.\n\nSaved search parameters:\n${paramPairs
         .map((p) => `• ${p}`)
@@ -959,17 +1185,18 @@ async function handleGoalConversation({ message = "", tiles = [], taskId = null,
         sites: directSites,
         searchParams: sp,
         stages: {
-          openSite: "automatic_user_commanded",
-          populateFields: directSites.some((s) => s.searchExecutedDirectly)
-            ? "applied_via_search_parameters"
+          websiteOpening: "initiated_user_commanded",
+          fieldPopulation: directSites.some((s) => s.searchExecutedDirectly)
+            ? "via_url_parameters"
             : hasParams
-            ? "assisted_non_submitting"
+            ? "dom_assist_non_submitting"
             : "not_needed",
-          executeSearch: directSites.every((s) => s.searchExecutedDirectly)
-            ? "authorized_by_user_request"
+          searchExecution: directSites.every((s) => s.searchExecutedDirectly)
+            ? "url_search_initiated"
             : directSites.some((s) => s.searchExecutedDirectly)
             ? "partial_provider_dependent"
             : "manual_user_required",
+          resultExtraction: "pending_page_load",
           completeBooking: "manual_user_required"
         }
       },

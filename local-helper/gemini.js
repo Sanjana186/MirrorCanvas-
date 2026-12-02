@@ -309,17 +309,28 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
 
   // 1. Build unified SourceProfiles for open browser tabs
   const tabSources = [];
-  const openVaultDocNames = new Set();
+  const openVaultDocsMap = new Map(); // docName -> { text, focused, tileId }
 
   (Array.isArray(tiles) ? tiles : []).forEach((t, idx) => {
-    // Detect if a local Vault doc is open on canvas so we merge its active attention & page into the Vault SourceProfile
+    // Detect if a local Vault doc is open on canvas so we merge its active attention & visible page into the Vault SourceProfile
     if (t.isLocalDoc || (t.url && /127\.0\.0\.1:\d+\/docs\/view/i.test(t.url))) {
       let docName = "";
       try {
-        docName = new URL(t.url).searchParams.get("name") || "";
+        const u = new URL(t.url);
+        docName = u.searchParams.get("name") || "";
+        if (!docName && u.searchParams.get("path")) {
+          docName = u.searchParams.get("path").split(/[\\/]/).pop() || "";
+        }
       } catch (_) {}
+      if (!docName && t.title) {
+        docName = String(t.title).replace(/^Open Document:\s*/i, "").trim();
+      }
       if (docName) {
-        openVaultDocNames.add(docName);
+        openVaultDocsMap.set(docName, {
+          text: String(t.text || "").trim(),
+          focused: Boolean(t.focused),
+          tileId: t.tileId || t.id
+        });
       }
       // If fileStore doesn't have it (e.g. unit test), treat it as a SOURCE_OF_TRUTH tab
       if (!fileStore || !docName || ![...fileStore.filesMap.values()].some((r) => r.name === docName)) {
@@ -330,26 +341,45 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
     tabSources.push(buildTabSourceProfile(t, idx));
   });
 
-  // 2. Build unified SourceProfiles for ALL Vault documents (NO Vault gate!)
+  // 2. Build unified SourceProfiles for Vault documents (explicitly opened board docs get TOP priority + active page text!)
   const docSources = [];
   if (fileStore && typeof fileStore.getSourceProfiles === "function") {
     const profiles = fileStore.getSourceProfiles();
-    for (const p of profiles) {
-      const isOpenOnBoard = openVaultDocNames.has(p.title);
-      if (isOpenOnBoard) {
-        p.attention = {
-          focused: false,
-          selected: true,
-          visible: true,
-          lastInteractedAt: Date.now()
+    for (const rawProfile of profiles) {
+      const openInfo = openVaultDocsMap.get(rawProfile.title);
+      if (openInfo) {
+        const p = {
+          ...rawProfile,
+          blocks: [...(rawProfile.blocks || [])],
+          attention: {
+            focused: openInfo.focused,
+            selected: true,
+            visible: true,
+            openOnBoard: true,
+            lastInteractedAt: Date.now()
+          }
         };
+        if (openInfo.text && openInfo.text.length >= 20) {
+          p.blocks.unshift({
+            blockId: "doc-active-page",
+            kind: "paragraph",
+            headingContext: `Currently Visible Page (${p.title})`,
+            text: openInfo.text.slice(0, 1200),
+            viewportVisible: true,
+            isPrimaryViewportItem: true,
+            position: 0,
+            readMethod: "PDF_ACTIVE_PAGE"
+          });
+        }
+        docSources.push(p);
+      } else {
+        docSources.push(rawProfile);
       }
-      docSources.push(p);
     }
   }
 
   const allSources = [...tabSources, ...docSources];
-  const openTabCount = tabSources.length + openVaultDocNames.size;
+  const openTabCount = tabSources.length + openVaultDocsMap.size;
 
   if (allSources.length === 0 || (openTabCount === 0 && !hasExplicitGoal)) {
     const emptyState = {

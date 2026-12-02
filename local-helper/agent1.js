@@ -458,6 +458,23 @@ function computeSourcePairAffinity(sA, sB, idfMap, explicitGoal = "") {
     reasons.push("listing_comparison_fit");
   }
 
+  // 4b. Explicitly opened board document (e.g. Unit 5.pdf open as a tile) paired with TOOL_CHAT (ChatGPT/Claude/Gemini)
+  const isOpenDocA = sA.kind === "document" && Boolean(sA.attention?.selected || sA.attention?.openOnBoard);
+  const isOpenDocB = sB.kind === "document" && Boolean(sB.attention?.selected || sB.attention?.openOnBoard);
+  if ((isOpenDocA && sB.role === "TOOL_CHAT") || (isOpenDocB && sA.role === "TOOL_CHAT")) {
+    score += 0.72;
+    reasons.push("open_board_doc_with_chat_tool");
+  }
+
+  // 4c. Travel Flight + Hotel tabs on the same board ALWAYS belong to the same trip check
+  // (even when cities differ — e.g. Chennai hotel + Goa flight is a critical destination conflict!)
+  const isFlightTab = (s) => s.kind === "tab" && /\b(flight|flights|airline|indigo|makemytrip\.com\/flight|cleartrip\.com\/flight|goibibo\.com\/flight|outbound|depart.*arrive)\b/i.test(`${s.title || ""} ${s.url || ""} ${(s.blocks || []).slice(0, 4).map((b) => b.text).join(" ")}`);
+  const isHotelTab = (s) => s.kind === "tab" && /\b(hotel|resort|booking\.com|agoda\.com|check-?in|check-?out|booking\s+confirmed|grand\s+chola|taj\s+|marriott|hilton|hyatt)\b/i.test(`${s.title || ""} ${s.url || ""} ${(s.blocks || []).slice(0, 4).map((b) => b.text).join(" ")}`);
+  if ((isFlightTab(sA) && isHotelTab(sB)) || (isHotelTab(sA) && isFlightTab(sB))) {
+    score += 0.62;
+    reasons.push("travel_flight_hotel_pair");
+  }
+
   // 5. Explicit goal bridges two sources that both align with the user's goal
   if (explicitGoal) {
     const gSimA = weightedSimilarity(explicitGoal, summaryA, idfMap);
@@ -705,7 +722,10 @@ RULES:
 3. Boards often contain unrelated tabs (e.g., YouTube, Reddit, docs, bank, random article). Put sources with no defensible relationship into status "UNRELATED". NEVER force unrelated sources into one active task!
 4. If the user provided an explicit goal/question OR a userCorrectedGoal in priorTasks, that takes TOP PRIORITY over passive inference.
 5. If priorTasks shows an ongoing task whose sources overlap with the current board (e.g., the user opened a new review/reference tab alongside existing tabs), keep it coherent with that ongoing task so context accumulates continuously.
-6. Vault documents (kind="document") are first-class sources alongside open tabs. Include a Vault document in an ACTIVE/POSSIBLE group whenever its entities, topic, or role plausibly connect to the open tabs or user goal. Put irrelevant Vault documents in UNRELATED.
+6. Vault documents (kind="document"):
+   - If a Vault document has openOnBoard=true (the user explicitly opened it as a tile on the canvas, e.g., Unit 5.pdf), it is a PRIMARY active source! ALWAYS include it in the ACTIVE group alongside any open TOOL_CHAT tile (e.g., ChatGPT) or related tab, and NEVER replace it with a closed background Vault file (like a resume).
+   - Closed background Vault documents (openOnBoard=false) should ONLY be included when they have a strong, defensible entity/form/topic connection; otherwise put them in UNRELATED.
+   - Travel tabs (a flight tab + a hotel tab or booking confirmation open on the same board) MUST be grouped into the SAME ACTIVE group even if their cities/dates differ—detecting destination or date mismatches between them is a primary workspace goal!
 7. Confidence guidelines:
    - >= 0.72 (HIGH): clear explicit goal OR strong shared entities/roles across 2+ sources.
    - 0.45 - 0.71 (MEDIUM): plausible task hypothesis (e.g., 2+ similar listings/articles or a form with partial context) — still worth gentle proactive help.
@@ -753,6 +773,7 @@ async function profileAndGroupSources({ sources, goal, priorTasks = [], callGemi
     failureReason: s.readability.failureReason || undefined,
     focused: Boolean(s.attention?.focused),
     selected: Boolean(s.attention?.selected),
+    openOnBoard: Boolean(s.attention?.openOnBoard || s.attention?.selected),
     inputLabels: (s.inputs || []).slice(0, 8).map((i) => i.label).filter(Boolean),
     entitySample: (s.entities || []).slice(0, 10).map((e) => `${e.type}${e.label ? `(${e.label})` : ""}=${e.displayValue}`),
     topSnippet: [
@@ -773,13 +794,14 @@ async function profileAndGroupSources({ sources, goal, priorTasks = [], callGemi
     openGaps: (pt.openGaps || []).slice(0, 4).map((g) => g.text || g)
   }));
 
-  const boardShapeKey = `profiler-v2.1:${shortHash({
+  const boardShapeKey = `profiler-v2.3:${shortHash({
     goal: String(goal || "").trim().toLowerCase(),
     prior: compactPrior.map((p) => `${p.taskId}:${p.hypothesis}`),
     shape: compactSources.map((c) => ({
       id: c.sourceId,
       title: c.title,
       role: c.role,
+      openOnBoard: c.openOnBoard,
       read: c.readability,
       inputs: c.inputLabels.length,
       ents: c.entitySample.slice(0, 4)

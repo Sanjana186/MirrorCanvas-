@@ -452,7 +452,7 @@ class TileInstance {
     this.dragStrip = this.card.querySelector(".tile-drag-strip");
     this.canvasContainer = this.card.querySelector(".canvas-container");
     this.canvas = this.card.querySelector("canvas");
-    this.ctx = this.canvas.getContext("2d");
+    this.ctx = this.canvas.getContext("2d", { alpha: false, desynchronized: true }) || this.canvas.getContext("2d");
     this.loader = this.card.querySelector(".loader-overlay");
     this.cropOverlay = this.card.querySelector(".tile-crop-overlay");
     this.cropBox = this.card.querySelector(".tile-crop-box");
@@ -501,10 +501,10 @@ class TileInstance {
     const nh = this.img.naturalHeight;
     const bw = this.canvas.width;
     const bh = this.canvas.height;
-    this.ctx.imageSmoothingEnabled = true;
-    this.ctx.imageSmoothingQuality = "high";
-    this.ctx.clearRect(0, 0, bw, bh);
-    // Avoid blurry aspect-ratio stretching when frame dimensions differ slightly from backing store
+    const exactMatch = Math.abs(nw - bw) <= 2 && Math.abs(nh - bh) <= 2;
+    this.ctx.imageSmoothingEnabled = !exactMatch;
+    if (!exactMatch) this.ctx.imageSmoothingQuality = "medium";
+    // Opaque JPEG covers full canvas — skip redundant clearRect!
     const targetAspect = bw / Math.max(1, bh);
     const frameAspect = nw / Math.max(1, nh);
     if (Math.abs(frameAspect - targetAspect) > 0.08) {
@@ -523,7 +523,7 @@ class TileInstance {
   setSize(w, h, mode, { showLoader = true, manual = true, explicitModeSwitch = false } = {}) {
     const targetMode = mode || this.mode || (w > 550 ? "desktop" : "mobile");
     const headerH = this.header ? this.header.offsetHeight || 42 : 42;
-    this.dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+    this.dpr = 1;
 
     // Avoid wiping <canvas> bitmap or firing redundant SET_VIEWPORT on minor UI banner/tray height shifts
     if (
@@ -559,9 +559,17 @@ class TileInstance {
       if (this.btnDesktop) this.btnDesktop.classList.remove("active");
     }
 
-    // Physical HiDPI backing store (eliminates blurry upscaled text on 125%-200% displays!)
-    const backingW = Math.round(w * this.dpr);
-    const backingH = Math.round(h * this.dpr);
+    // Virtual full-desktop viewport (>= 1280px wide, exact same aspect ratio) so multi-column apps
+    // like Notion, MakeMyTrip, and Booking.com NEVER squish into broken single-letter columns!
+    const vw = targetMode === "desktop" ? Math.max(1280, Math.round(w)) : Math.round(w);
+    const vh = targetMode === "desktop" ? Math.max(720, Math.round(h * (vw / Math.max(1, w)))) : Math.round(h);
+    this.virtualWidth = vw;
+    this.virtualHeight = vh;
+
+    // Backing store matches card at 1.25x in desktop mode so 1280px downscales crisply
+    const backingScale = targetMode === "desktop" ? 1.25 : 1;
+    const backingW = Math.round(w * backingScale);
+    const backingH = Math.round(h * backingScale);
     this.canvas.style.width = `${w}px`;
     this.canvas.style.height = `${h}px`;
     if (this.canvas.width !== backingW || this.canvas.height !== backingH) {
@@ -580,9 +588,11 @@ class TileInstance {
     port.postMessage({
       type: "SET_VIEWPORT",
       tileId: this.id,
-      width: w,
-      height: h,
-      dpr: this.dpr,
+      width: vw,
+      height: vh,
+      streamWidth: backingW,
+      streamHeight: backingH,
+      dpr: 1,
       mode: targetMode,
       explicitModeSwitch: Boolean(explicitModeSwitch)
     });
@@ -710,8 +720,11 @@ class TileInstance {
     });
 
     this.canvas.addEventListener("pointermove", (e) => {
+      // Never send hover IPC to unfocused tiles!
+      if (!isPointerDown && focusedTileId !== this.id) return;
       const now = Date.now();
-      if (now - lastMoveSentAt < 36) return;
+      const moveInterval = isPointerDown ? 36 : 140;
+      if (now - lastMoveSentAt < moveInterval) return;
       lastMoveSentAt = now;
       const { ratioX, ratioY } = getPointerRatios(e);
 
@@ -770,18 +783,37 @@ class TileInstance {
     this.canvas.addEventListener("pointerup", handlePointerEnd);
     this.canvas.addEventListener("pointercancel", handlePointerEnd);
 
-    // Pixel-Normalized Wheel Scroll Relay (smooth on trackpads, mouse wheels, and nested scroll containers)
+    // Zero-latency Leading-Edge Wheel Scroll Relay (immediate first tick + 16ms 60Hz coalescing)
     let scrollTimer = null;
     let pendingDeltaX = 0;
     let pendingDeltaY = 0;
     let lastWheelRatioX = 0.5;
     let lastWheelRatioY = 0.5;
+    let lastWheelSentAt = 0;
+
+    const flushWheel = () => {
+      if (pendingDeltaX === 0 && pendingDeltaY === 0) return;
+      lastWheelSentAt = performance.now();
+      port.postMessage({
+        type: "SCROLL",
+        tileId: this.id,
+        ratioX: lastWheelRatioX,
+        ratioY: lastWheelRatioY,
+        deltaX: pendingDeltaX,
+        deltaY: pendingDeltaY
+      });
+      pendingDeltaX = 0;
+      pendingDeltaY = 0;
+    };
 
     this.canvas.addEventListener(
       "wheel",
       (e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (focusedTileId !== this.id) {
+          setFocusedTile(this.id);
+        }
         const { ratioX, ratioY } = getPointerRatios(e);
         lastWheelRatioX = ratioX;
         lastWheelRatioY = ratioY;
@@ -790,20 +822,14 @@ class TileInstance {
         pendingDeltaX += e.deltaX * scale;
         pendingDeltaY += e.deltaY * scale;
 
-        if (!scrollTimer) {
+        const now = performance.now();
+        if (!scrollTimer && now - lastWheelSentAt >= 16) {
+          flushWheel();
+        } else if (!scrollTimer) {
           scrollTimer = setTimeout(() => {
-            port.postMessage({
-              type: "SCROLL",
-              tileId: this.id,
-              ratioX: lastWheelRatioX,
-              ratioY: lastWheelRatioY,
-              deltaX: pendingDeltaX,
-              deltaY: pendingDeltaY
-            });
-            pendingDeltaX = 0;
-            pendingDeltaY = 0;
             scrollTimer = null;
-          }, 28);
+            flushWheel();
+          }, 16);
         }
       },
       { passive: false }
@@ -916,8 +942,13 @@ class TileInstance {
 
       const onMouseMove = (ev) => {
         if (!isResizing) return;
-        const newW = Math.max(380, Math.min(1200, startW + (ev.clientX - startX)));
-        const newH = Math.max(380, Math.min(920, startH + (ev.clientY - startY)));
+        const isDesktop = (this.mode || "desktop") === "desktop";
+        const minW = isDesktop ? 760 : 390;
+        const maxW = isDesktop ? 1280 : 460;
+        const minH = isDesktop ? 480 : 540;
+        const maxH = 920;
+        const newW = Math.max(minW, Math.min(maxW, startW + (ev.clientX - startX)));
+        const newH = Math.max(minH, Math.min(maxH, startH + (ev.clientY - startY)));
         this.card.style.width = `${newW}px`;
         this.card.style.height = `${newH}px`;
       };
@@ -929,8 +960,12 @@ class TileInstance {
         window.removeEventListener("mouseup", onMouseUp);
 
         const headerH = this.header ? this.header.offsetHeight || 42 : 42;
-        const curW = Math.max(380, Math.min(1200, this.card.offsetWidth));
-        const curH = Math.max(340, this.card.offsetHeight - headerH);
+        const isDesktop = (this.mode || "desktop") === "desktop";
+        const minW = isDesktop ? 760 : 390;
+        const maxW = isDesktop ? 1280 : 460;
+        const minH = isDesktop ? 440 : 500;
+        const curW = Math.max(minW, Math.min(maxW, this.card.offsetWidth));
+        const curH = Math.max(minH, Math.min(900, this.card.offsetHeight - headerH));
         // Preserve current desktop/mobile mode on resize so user's form state is never reloaded
         this.setSize(curW, curH, this.mode || "desktop", { showLoader: false, manual: true, explicitModeSwitch: false });
       };
@@ -1268,20 +1303,124 @@ class TileInstance {
     });
   }
 
-  // Latest-frame-wins renderer (drops stale frames if decode is still busy — zero frame backlog lag)
-  renderFrame(base64Data) {
+  // Stage 1: Honest tile status / slow-load / error / disconnect overlay with 1-click recovery
+  setTileStatus(state, detail = "") {
+    const host = this.viewportEl || (this.canvas && this.canvas.parentElement) || this.card;
+    if (!host) return;
+    if (this._slowLoadTimer) {
+      clearTimeout(this._slowLoadTimer);
+      this._slowLoadTimer = null;
+    }
+
+    let banner = host.querySelector(".tile-status-banner");
+    if (state === "live") {
+      this.tileState = "live";
+      if (banner) banner.remove();
+      return;
+    }
+
+    this.tileState = state;
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.className = "tile-status-banner";
+      host.appendChild(banner);
+    }
+
+    if (state === "loading") {
+      banner.className = "tile-status-banner loading";
+      banner.innerHTML = `<span class="tile-status-dot"></span><span>Loading ${escapeHtml(this.getDomain(this.url))}…</span>`;
+      this._slowLoadTimer = setTimeout(() => {
+        if (this.tileState === "loading") {
+          this.setTileStatus("slow", "Site is taking longer than usual to respond.");
+        }
+      }, 9000);
+      return;
+    }
+
+    if (state === "slow") {
+      banner.className = "tile-status-banner warn";
+      banner.innerHTML = `
+        <span>⏳ Slow page — still loading ${escapeHtml(this.getDomain(this.url))}</span>
+        <div class="tile-status-actions">
+          <button type="button" class="tile-status-btn retry-btn">↻ Retry</button>
+          <button type="button" class="tile-status-btn open-tab-btn">↗ Tab</button>
+        </div>
+      `;
+    } else if (state === "error" || state === "disconnected") {
+      banner.className = `tile-status-banner ${state === "error" ? "error" : "disconnected"}`;
+      const heading = state === "error" ? "Navigation failed" : "Tile disconnected";
+      const msg = detail || (state === "error" ? "Could not load this URL." : "The live browser tab closed or detached.");
+      banner.innerHTML = `
+        <span>⚠️ <b>${heading}:</b> ${escapeHtml(msg)}</span>
+        <div class="tile-status-actions">
+          <button type="button" class="tile-status-btn retry-btn">↻ Reconnect</button>
+          <button type="button" class="tile-status-btn open-tab-btn">↗ Open URL</button>
+        </div>
+      `;
+    }
+
+    const retryBtn = banner.querySelector(".retry-btn");
+    if (retryBtn) {
+      retryBtn.onclick = (e) => {
+        e.stopPropagation();
+        this.reconnect();
+      };
+    }
+    const openBtn = banner.querySelector(".open-tab-btn");
+    if (openBtn) {
+      openBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (this.url) window.open(this.url, "_blank", "noopener");
+      };
+    }
+  }
+
+  reconnect() {
+    if (this.isLocalDoc) return;
+    this.setTileStatus("loading");
+    if (this.loader) this.loader.style.display = "flex";
+    port.postMessage({
+      type: "RECONNECT_TILE",
+      tileId: this.id,
+      url: this.url,
+      mode: this.mode,
+      width: this.width,
+      height: this.height,
+      dpr: Math.min(1.25, window.devicePixelRatio || 1)
+    });
+    logActivity("BOARD", `Reconnecting tile ${this.getDomain(this.url)}`);
+  }
+
+  // Latest-frame-wins renderer with CDP FRAME_ACK backpressure (zero queued frame lag!)
+  renderFrame(base64Data, metadata = null, sessionId = null) {
     this.loader.style.display = "none";
+    if (this.tileState === "disconnected" || this.tileState === "error" || this.tileState === "slow") {
+      this.setTileStatus("live");
+    }
+    const ackNow = (sid) => {
+      if (sid !== null && sid !== undefined) {
+        port.postMessage({ type: "FRAME_ACK", tileId: this.id, sessionId: sid });
+      }
+    };
     if (this.decodingFrame) {
+      // Drop superseded pending frame immediately and ACK it
+      if (this.pendingFrameSessionId !== null && this.pendingFrameSessionId !== undefined) {
+        ackNow(this.pendingFrameSessionId);
+      }
       this.pendingFrameData = base64Data;
+      this.pendingFrameSessionId = sessionId;
       return;
     }
     this.decodingFrame = true;
     const finish = () => {
+      ackNow(sessionId);
       this.decodingFrame = false;
       if (this.pendingFrameData) {
         const next = this.pendingFrameData;
+        const nextSid = this.pendingFrameSessionId;
         this.pendingFrameData = null;
-        this.renderFrame(next);
+        this.pendingFrameSessionId = null;
+        this.renderFrame(next, null, nextSid);
       }
     };
     this.img.onload = () => {
@@ -1353,41 +1492,54 @@ function setFocusedTile(tileId) {
   }
 }
 
-// Deliberate, bounded board layout:
-// - Sensible min/max tile widths (600-1160px desktop, 390-460px mobile)
-// - Preserves existing manually-resized tiles & positions when new tiles are opened
-// - Uses clean horizontal scrolling with consistent 16px gaps instead of overlapping or crushing tiles
+// Zero-Dance Stable Board Layout:
+// - Desktop tiles use a comfortable fixed width (880px default, 760-1280px manual bounds) so websites NEVER squish or dance!
+// - Opening a new tile from Chat or toggling Side Chat NEVER shrinks or reflows existing tiles.
+// - Only sizes uninitialized tiles (or resets all when user explicitly clicks Equal/Reset layout).
+function getStableTileSize(tileMode = "desktop") {
+  const availW = viewportStage ? Math.max(760, viewportStage.clientWidth - 28) : 920;
+  const availH = viewportStage ? Math.max(500, viewportStage.clientHeight - 20) : 680;
+  const headerH = 44;
+  const canvasH = Math.max(460, Math.min(860, availH - headerH));
+  if (tileMode !== "desktop") {
+    return { width: 412, height: Math.max(540, Math.min(860, canvasH)) };
+  }
+  const width = Math.max(780, Math.min(920, availW));
+  return { width, height: canvasH };
+}
+
 function layoutEqualWidths(forceResetManual = false) {
   if (!viewportStage) return;
   const visibleTiles = Array.from(tiles.values()).filter((t) => t.card.style.display !== "none");
-  const count = visibleTiles.length;
-  if (count === 0) return;
-
-  const gap = 16;
-  const stagePadX = 20;
-  const stagePadY = 16;
-  const availW = Math.max(420, viewportStage.clientWidth - stagePadX);
-  const availH = Math.max(420, viewportStage.clientHeight - stagePadY);
-  const splitW = Math.floor((availW - gap * (count - 1)) / count);
+  if (visibleTiles.length === 0) return;
 
   for (const tile of visibleTiles) {
-    if (!forceResetManual && tile.manualResized) continue;
+    // CRITICAL: Never reflow/resize already-sized tiles unless user explicitly requests a reset!
+    if (!forceResetManual && (tile.hasInitialSize || tile.manualResized)) continue;
     if (forceResetManual) tile.manualResized = false;
-    const headerH = tile.header ? tile.header.offsetHeight || 42 : 42;
-    const canvasH = Math.max(380, Math.min(880, availH - headerH));
     const tileMode = tile.mode || currentDefaultMode || "desktop";
-    const minW = tileMode === "desktop" ? 600 : 390;
-    const maxW = tileMode === "desktop" ? 1160 : 460;
-    const targetW = Math.min(maxW, Math.max(minW, splitW));
-    tile.setSize(targetW, canvasH, tileMode, { showLoader: false, manual: false, explicitModeSwitch: false });
+    const { width, height } = getStableTileSize(tileMode);
+    tile.setSize(width, height, tileMode, { showLoader: false, manual: false, explicitModeSwitch: false });
   }
 }
 
 let stageResizeTimer = null;
+let lastStageHeight = viewportStage ? viewportStage.clientHeight : 0;
 if (viewportStage && typeof ResizeObserver !== "undefined") {
   const ro = new ResizeObserver(() => {
+    // Ignore horizontal shifts caused by Side Chat / Shelf opening — NEVER dance existing tiles!
+    const curH = viewportStage.clientHeight;
+    if (Math.abs(curH - lastStageHeight) < 48) return;
+    lastStageHeight = curH;
     clearTimeout(stageResizeTimer);
-    stageResizeTimer = setTimeout(() => layoutEqualWidths(false), 120);
+    stageResizeTimer = setTimeout(() => {
+      for (const tile of tiles.values()) {
+        if (tile.card.style.display === "none" || tile.manualResized) continue;
+        const headerH = tile.header ? tile.header.offsetHeight || 42 : 42;
+        const nextH = Math.max(460, Math.min(860, curH - 20 - headerH));
+        tile.setSize(tile.width, nextH, tile.mode || "desktop", { showLoader: false, manual: false, explicitModeSwitch: false });
+      }
+    }, 240);
   });
   ro.observe(viewportStage);
 }
@@ -1416,14 +1568,19 @@ function spawnTile(url, mode = currentDefaultMode) {
   tile.card.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "end" });
 
   if (!tile.isLocalDoc) {
+    const tMode = tile.mode || mode;
+    const vw = tile.virtualWidth || (tMode === "desktop" ? Math.max(1280, Math.round(tile.width)) : Math.round(tile.width));
+    const vh = tile.virtualHeight || (tMode === "desktop" ? Math.max(720, Math.round(tile.height * (vw / Math.max(1, tile.width)))) : Math.round(tile.height));
     port.postMessage({
       type: "SPAWN_TILE",
       tileId,
       url: targetUrl,
-      mode: tile.mode || mode,
-      width: tile.width,
-      height: tile.height,
-      dpr: tile.dpr || Math.min(2, Math.max(1, window.devicePixelRatio || 1))
+      mode: tMode,
+      width: vw,
+      height: vh,
+      streamWidth: tile.canvas ? tile.canvas.width : tile.width,
+      streamHeight: tile.canvas ? tile.canvas.height : tile.height,
+      dpr: 1
     });
   }
 
@@ -3011,7 +3168,7 @@ port.onMessage.addListener((m) => {
   if (m.type === "FRAME") {
     const tile = tiles.get(m.tileId);
     if (tile) {
-      tile.renderFrame(m.data, m.metadata);
+      tile.renderFrame(m.data, m.metadata, m.sessionId);
     }
   }
 
@@ -3024,7 +3181,7 @@ port.onMessage.addListener((m) => {
       refreshTileIndices();
       updateUIState();
       setFocusedTile(m.tileId);
-      layoutEqualWidths(true);
+      layoutEqualWidths(false);
     }
     if (tile) {
       tile.tabId = m.tabId;
@@ -3032,12 +3189,59 @@ port.onMessage.addListener((m) => {
       tile.titleEl.textContent = tile.getDomain(tile.url);
       tile.titleEl.title = tile.url;
       tile.loader.style.display = "none";
+      tile.setTileStatus("loading");
       tile.updateDragChips();
       renderTileRail();
       if (focusedTileId === m.tileId) {
         tile.canvas.focus({ preventScroll: true });
       }
       evaluateProactiveCopilot();
+    }
+  }
+
+  if (m.type === "TILE_LOADING") {
+    const tile = tiles.get(m.tileId);
+    if (tile && tile.tileState !== "error" && tile.tileState !== "disconnected") {
+      tile.setTileStatus("loading");
+    }
+  }
+
+  if (m.type === "TILE_LOAD_COMPLETE") {
+    const tile = tiles.get(m.tileId);
+    if (tile && tile.tileState !== "error" && tile.tileState !== "disconnected") {
+      tile.setTileStatus("live");
+    }
+  }
+
+  if (m.type === "TILE_NAV_ERROR") {
+    const tile = tiles.get(m.tileId);
+    if (tile) {
+      tile.loader.style.display = "none";
+      tile.setTileStatus("error", m.errorText || "Page failed to load");
+      logActivity("ALERT", `Navigation failed on ${tile.getDomain(m.url || tile.url)} (${m.errorText || "error"})`);
+    }
+  }
+
+  if (m.type === "TILE_DISCONNECTED") {
+    const tile = tiles.get(m.tileId);
+    if (tile) {
+      tile.loader.style.display = "none";
+      const reasonText =
+        m.reason === "tab_closed"
+          ? "Backing Chrome tab was closed."
+          : m.reason === "canceled_by_user"
+          ? "Debugger detached by user."
+          : `Live connection detached (${m.reason || "detached"}).`;
+      tile.setTileStatus("disconnected", reasonText);
+      logActivity("ALERT", `Tile disconnected: ${tile.getDomain(tile.url)} (${m.reason || "detached"})`);
+    }
+  }
+
+  if (m.type === "ERROR" && m.tileId) {
+    const tile = tiles.get(m.tileId);
+    if (tile) {
+      tile.loader.style.display = "none";
+      tile.setTileStatus("error", m.error || "Could not start live tile");
     }
   }
 
@@ -3291,7 +3495,6 @@ function setChatSidebarOpen(open) {
   if (chatOpen && chatInput) {
     setTimeout(() => chatInput.focus(), 120);
   }
-  setTimeout(() => layoutEqualWidths(false), 220);
 }
 
 if (toggleChatBtn) {
@@ -3331,11 +3534,24 @@ function updateChatTripCard(taskContext) {
   const dates = startDate && endDate ? `${startDate} – ${endDate}` : startDate || endDate || "Dates pending";
 
   const pills = [];
-  for (const c of (st.confirmed || []).slice(0, 4)) {
+  if (st.flights && st.flights.selected) {
+    pills.push(`<span class="trip-pill confirmed" title="Selected flight (${escapeHtml(st.flights.selected.sourceTitle || "user")})">✈ ${escapeHtml(st.flights.selected.label)}</span>`);
+  } else if (st.flights && Array.isArray(st.flights.shortlisted) && st.flights.shortlisted.length > 0) {
+    pills.push(`<span class="trip-pill inferred">✈ ${st.flights.shortlisted.length} flight shortlisted</span>`);
+  }
+  if (st.hotels && st.hotels.selected) {
+    pills.push(`<span class="trip-pill confirmed" title="Selected hotel (${escapeHtml(st.hotels.selected.sourceTitle || "user")})">🏨 ${escapeHtml(st.hotels.selected.label)}</span>`);
+  } else if (st.hotels && Array.isArray(st.hotels.shortlisted) && st.hotels.shortlisted.length > 0) {
+    pills.push(`<span class="trip-pill inferred">🏨 ${st.hotels.shortlisted.length} hotel shortlisted</span>`);
+  }
+  if (Array.isArray(st.itinerary) && st.itinerary.length > 0) {
+    pills.push(`<span class="trip-pill confirmed">📍 ${st.itinerary.length} place${st.itinerary.length === 1 ? "" : "s"}</span>`);
+  }
+  for (const c of (st.confirmed || []).slice(0, 3)) {
     if (c.key === "origin" || c.key === "destination" || c.key === "departureDate" || c.key === "returnDate") continue;
     pills.push(`<span class="trip-pill confirmed" title="Confirmed (${escapeHtml(c.sourceTitle || c.sourceId)})">✓ ${escapeHtml(c.key)}: ${escapeHtml(c.value)}</span>`);
   }
-  for (const inf of (st.inferred || []).slice(0, 3)) {
+  for (const inf of (st.inferred || []).slice(0, 2)) {
     pills.push(`<span class="trip-pill inferred" title="${escapeHtml(inf.note || "Assumed/inferred")}">~ ${escapeHtml(inf.key)}: ${escapeHtml(inf.value)} (assumed)</span>`);
   }
   for (const unv of (st.unverified || []).slice(0, 2)) {
@@ -3855,6 +4071,197 @@ const tabGroupsList = document.getElementById("tabGroupsList");
 const saveGroupNameInput = document.getElementById("saveGroupNameInput");
 const saveTabGroupBtn = document.getElementById("saveTabGroupBtn");
 
+const SAVED_GROUPS_KEY = "mc_saved_groups_v1";
+let latestLiveChromeGroups = [];
+
+async function loadSavedGroups() {
+  try {
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      const data = await chrome.storage.local.get(SAVED_GROUPS_KEY);
+      if (Array.isArray(data[SAVED_GROUPS_KEY])) return data[SAVED_GROUPS_KEY];
+    }
+  } catch (_) {}
+  try {
+    const raw = localStorage.getItem(SAVED_GROUPS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+async function persistSavedGroups(groups) {
+  const clean = (Array.isArray(groups) ? groups : []).slice(0, 30);
+  try {
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+      await chrome.storage.local.set({ [SAVED_GROUPS_KEY]: clean });
+    }
+  } catch (_) {}
+  try {
+    localStorage.setItem(SAVED_GROUPS_KEY, JSON.stringify(clean));
+  } catch (_) {}
+  return clean;
+}
+
+async function saveReusableGroup({ title, items, taskId = null }) {
+  const cleanTitle = String(title || "").trim().slice(0, 48) || "Saved Workspace";
+  const cleanItems = (Array.isArray(items) ? items : [])
+    .filter((it) => it && it.url && /^https?:\/\//i.test(it.url))
+    .slice(0, 10)
+    .map((it) => ({
+      url: it.url,
+      title: String(it.title || it.url).slice(0, 80),
+      mode: it.mode === "mobile" ? "mobile" : "desktop",
+      width: Number(it.width) || undefined,
+      height: Number(it.height) || undefined
+    }));
+  if (cleanItems.length === 0) return null;
+
+  const existing = await loadSavedGroups();
+  const sig = cleanTitle.toLowerCase();
+  const entry = {
+    id: `grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    title: cleanTitle,
+    savedAt: Date.now(),
+    taskId: taskId || activeChatTaskId || null,
+    tiles: cleanItems
+  };
+
+  const idx = existing.findIndex((g) => String(g.title || "").toLowerCase() === sig);
+  if (idx >= 0) {
+    entry.id = existing[idx].id;
+    existing.splice(idx, 1);
+  }
+  existing.unshift(entry);
+  await persistSavedGroups(existing);
+  return entry;
+}
+
+async function deleteReusableGroup(groupId) {
+  const existing = await loadSavedGroups();
+  const next = existing.filter((g) => g.id !== groupId);
+  await persistSavedGroups(next);
+  renderTabGroupsModal(latestLiveChromeGroups);
+}
+
+function openSavedGroup(group, { replaceBoard = false } = {}) {
+  if (!group || !Array.isArray(group.tiles) || group.tiles.length === 0) return;
+  if (replaceBoard && tiles.size > 0) {
+    clearAllTiles();
+  }
+  currentGoal = group.title;
+  if (group.taskId) activeChatTaskId = group.taskId;
+  group.tiles.slice(0, MAX_TILES).forEach((t, idx) => {
+    setTimeout(() => {
+      const id = spawnTile(t.url, t.mode || currentDefaultMode);
+      const tile = id ? tiles.get(id) : null;
+      if (tile && t.width && t.height) {
+        tile.setSize(t.width, t.height, t.mode || "desktop", { showLoader: false, manual: true, explicitModeSwitch: false });
+      }
+    }, idx * 180);
+  });
+  logActivity("BOARD", `Reopened saved group "${group.title}" (${group.tiles.length} site${group.tiles.length === 1 ? "" : "s"})`);
+  setHudBadge("green", "GROUP RESTORED");
+  hudMessage.textContent = `Reopened "${group.title}" (${group.tiles.length} site${group.tiles.length === 1 ? "" : "s"}).`;
+  closeTabGroupsModal();
+}
+
+async function renderTabGroupsModal(liveGroups = []) {
+  if (!tabGroupsList) return;
+  latestLiveChromeGroups = Array.isArray(liveGroups) ? liveGroups : [];
+  const saved = await loadSavedGroups();
+  tabGroupsList.innerHTML = "";
+
+  // 1. PERMANENT SAVED REUSABLE GROUPS (survive closing tabs & restarting Chrome!)
+  const savedHeading = document.createElement("div");
+  savedHeading.className = "toolbar-label";
+  savedHeading.style.margin = "4px 2px 6px";
+  savedHeading.textContent = `⭐ SAVED REUSABLE GROUPS (${saved.length}) — PERSISTS EVEN AFTER CLOSING TABS`;
+  tabGroupsList.appendChild(savedHeading);
+
+  if (saved.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "activity-empty";
+    empty.style.marginBottom = "12px";
+    empty.textContent = "No saved groups yet. Open websites on your board, type a name above, and click Save Board to reuse it anytime!";
+    tabGroupsList.appendChild(empty);
+  } else {
+    for (const g of saved) {
+      const card = document.createElement("div");
+      card.className = "file-result-card";
+      const domains = g.tiles.map((t) => getDomainBadge(t.url)).join(" • ").slice(0, 140);
+      const when = g.savedAt ? new Date(g.savedAt).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
+      card.innerHTML = `
+        <div class="file-result-info">
+          <div class="file-result-top">
+            <span class="file-result-name">⭐ <span>${escapeHtml(g.title)}</span></span>
+            <span class="file-result-meta">${g.tiles.length} site(s)${when ? ` • Saved ${escapeHtml(when)}` : ""}</span>
+          </div>
+          <div class="file-result-snippet">${escapeHtml(domains)}</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+          <button type="button" class="file-select-btn open-saved-btn" title="Replace board with this saved group">Open</button>
+          <button type="button" class="activity-mini-btn add-saved-btn" title="Add these sites alongside open tiles">+ Add</button>
+          <button type="button" class="activity-mini-btn del-saved-btn" title="Delete saved group">✕</button>
+        </div>
+      `;
+      card.querySelector(".open-saved-btn").onclick = () => openSavedGroup(g, { replaceBoard: true });
+      card.querySelector(".add-saved-btn").onclick = () => openSavedGroup(g, { replaceBoard: false });
+      card.querySelector(".del-saved-btn").onclick = () => deleteReusableGroup(g.id);
+      tabGroupsList.appendChild(card);
+    }
+  }
+
+  // 2. LIVE CHROME TAB GROUPS (currently open in browser)
+  const liveHeading = document.createElement("div");
+  liveHeading.className = "toolbar-label";
+  liveHeading.style.margin = "14px 2px 6px";
+  liveHeading.textContent = `🗂️ LIVE CHROME TAB GROUPS (${latestLiveChromeGroups.length})`;
+  tabGroupsList.appendChild(liveHeading);
+
+  if (latestLiveChromeGroups.length === 0) {
+    const emptyLive = document.createElement("div");
+    emptyLive.className = "activity-empty";
+    emptyLive.textContent = "No live Chrome Tab Groups open right now.";
+    tabGroupsList.appendChild(emptyLive);
+  } else {
+    for (const g of latestLiveChromeGroups) {
+      const card = document.createElement("div");
+      card.className = "file-result-card";
+      card.innerHTML = `
+        <div class="file-result-info">
+          <div class="file-result-top">
+            <span class="file-result-name">🗂️ <span>${escapeHtml(g.title)}</span></span>
+            <span class="file-result-meta">${g.tabs.length} tab(s) • ${escapeHtml(g.color)}</span>
+          </div>
+          <div class="file-result-snippet">${escapeHtml(g.tabs.map((t) => t.title).join(" • ").slice(0, 140))}</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+          <button type="button" class="file-select-btn open-live-btn">Open</button>
+          <button type="button" class="activity-mini-btn save-live-btn" title="Save permanently as a reusable group">💾 Save</button>
+        </div>
+      `;
+      card.querySelector(".open-live-btn").onclick = () => {
+        if (g.tabs.length === 0) return;
+        currentGoal = g.title;
+        g.tabs.slice(0, 6).forEach((t, idx) => {
+          setTimeout(() => spawnTile(t.url, currentDefaultMode), idx * 160);
+        });
+        logActivity("BOARD", `Imported Chrome Tab Group "${g.title}" (${g.tabs.length} tabs)`);
+        closeTabGroupsModal();
+      };
+      card.querySelector(".save-live-btn").onclick = async () => {
+        const savedEntry = await saveReusableGroup({ title: g.title, items: g.tabs });
+        if (savedEntry) {
+          logActivity("BOARD", `Saved Chrome Tab Group "${g.title}" permanently for reuse`);
+          renderTabGroupsModal(latestLiveChromeGroups);
+        }
+      };
+      tabGroupsList.appendChild(card);
+    }
+  }
+}
+
 function closeTabGroupsModal() {
   if (tabGroupsModal) tabGroupsModal.classList.add("hidden");
 }
@@ -3862,9 +4269,7 @@ function closeTabGroupsModal() {
 if (tabGroupsBtn && tabGroupsModal) {
   tabGroupsBtn.onclick = () => {
     tabGroupsModal.classList.remove("hidden");
-    if (tabGroupsList) {
-      tabGroupsList.innerHTML = `<div class="activity-empty">Loading Chrome Tab Groups...</div>`;
-    }
+    renderTabGroupsModal(latestLiveChromeGroups);
     port.postMessage({ type: "GET_TAB_GROUPS" });
   };
 }
@@ -3876,8 +4281,33 @@ if (tabGroupsModal) {
 }
 
 if (saveTabGroupBtn) {
-  saveTabGroupBtn.onclick = () => {
-    const title = (saveGroupNameInput && saveGroupNameInput.value.trim()) || currentGoal || "MirrorCanvas";
+  saveTabGroupBtn.onclick = async () => {
+    const title = (saveGroupNameInput && saveGroupNameInput.value.trim()) || currentGoal || "Saved Workspace";
+    const boardItems = Array.from(tiles.values())
+      .filter((t) => t.url && /^https?:\/\//i.test(t.url))
+      .map((t) => ({
+        url: t.url,
+        title: (tileContexts.get(t.id)?.title) || t.getDomain(t.url),
+        mode: t.mode || "desktop",
+        width: t.width,
+        height: t.height
+      }));
+
+    if (boardItems.length === 0) {
+      setHudBadge("amber", "SAVE SKIPPED");
+      hudMessage.textContent = "Open at least 1 website tile on the board before saving a reusable group.";
+      return;
+    }
+
+    const saved = await saveReusableGroup({ title, items: boardItems, taskId: activeChatTaskId });
+    if (saved) {
+      if (saveGroupNameInput) saveGroupNameInput.value = "";
+      setHudBadge("green", "GROUP SAVED");
+      hudMessage.textContent = `Saved "${saved.title}" (${saved.tiles.length} site${saved.tiles.length === 1 ? "" : "s"}) permanently — you can close tabs and reopen anytime.`;
+      logActivity("BOARD", `Saved reusable group "${saved.title}" (${saved.tiles.length} sites)`);
+      renderTabGroupsModal(latestLiveChromeGroups);
+    }
+    // Also group live Chrome tabs if desired
     port.postMessage({ type: "SAVE_TAB_GROUP", title });
   };
 }
@@ -3885,46 +4315,12 @@ if (saveTabGroupBtn) {
 port.onMessage.addListener((m) => {
   if (m.type === "TAB_GROUPS_LIST" && tabGroupsList) {
     const groups = Array.isArray(m.groups) ? m.groups : [];
-    if (groups.length === 0) {
-      tabGroupsList.innerHTML = `<div class="activity-empty">No Chrome Tab Groups found in your browser yet. Group some tabs in Chrome or save this board above!</div>`;
-      return;
-    }
-    tabGroupsList.innerHTML = "";
-    for (const g of groups) {
-      const card = document.createElement("div");
-      card.className = "file-result-card";
-      card.innerHTML = `
-        <div class="file-result-info">
-          <div class="file-result-top">
-            <span class="file-result-name">🗂️ <span>${escapeHtml(g.title)}</span></span>
-            <span class="file-result-meta">${g.tabs.length} tab(s) • ${escapeHtml(g.color)}</span>
-          </div>
-          <div class="file-result-snippet">${escapeHtml(g.tabs.map((t) => t.title).join(" • ").slice(0, 140))}</div>
-        </div>
-        <button type="button" class="file-select-btn">Open Group</button>
-      `;
-      card.querySelector(".file-select-btn").onclick = () => {
-        if (g.tabs.length === 0) return;
-        currentGoal = g.title;
-        g.tabs.slice(0, 6).forEach((t, idx) => {
-          setTimeout(() => spawnTile(t.url, currentDefaultMode), idx * 140);
-        });
-        logActivity("BOARD", `Imported Chrome Tab Group "${g.title}" (${g.tabs.length} tabs)`);
-        closeTabGroupsModal();
-      };
-      tabGroupsList.appendChild(card);
-    }
+    renderTabGroupsModal(groups);
   }
 
   if (m.type === "TAB_GROUP_SAVED") {
     if (m.ok) {
-      setHudBadge("green", "GROUP SAVED");
-      hudMessage.textContent = `Saved ${m.count} board tab(s) into a Chrome Tab Group.`;
-      logActivity("BOARD", `Saved ${m.count} board tabs to Chrome Tab Group`);
       port.postMessage({ type: "GET_TAB_GROUPS" });
-    } else {
-      setHudBadge("amber", "SAVE SKIPPED");
-      hudMessage.textContent = "Open at least 1 website tile on the board before saving a Tab Group.";
     }
   }
 });
