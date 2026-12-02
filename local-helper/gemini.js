@@ -330,20 +330,19 @@ async function analyzeWorkspace({ goal = "", tiles = [], approvedDocsOnly = true
     tabSources.push(buildTabSourceProfile(t, idx));
   });
 
-  // 2. Build unified SourceProfiles for ALL Vault documents (NO Vault gate!)
+  // 2. Build unified SourceProfiles ONLY for Vault documents explicitly opened on the board
   const docSources = [];
   if (fileStore && typeof fileStore.getSourceProfiles === "function") {
     const profiles = fileStore.getSourceProfiles();
     for (const p of profiles) {
       const isOpenOnBoard = openVaultDocNames.has(p.title);
-      if (isOpenOnBoard) {
-        p.attention = {
-          focused: false,
-          selected: true,
-          visible: true,
-          lastInteractedAt: Date.now()
-        };
-      }
+      if (!isOpenOnBoard) continue;
+      p.attention = {
+        focused: false,
+        selected: true,
+        visible: true,
+        lastInteractedAt: Date.now()
+      };
       docSources.push(p);
     }
   }

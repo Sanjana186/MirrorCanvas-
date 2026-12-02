@@ -43,8 +43,9 @@ CRITICAL SAFETY, GROUNDING & PROACTIVITY RULES:
    - COMPARISON: Compare options on task-relevant criteria, explain practical trade-offs, and recommend with evidence.
    - GAP: Critical decision info, requirement, or source is missing/unverified from the current board.
    - SYNTHESIS: Combine evidence across sources into a helpful takeaway or progress update.
-   - NEXT_STEP: Propose an approval-gated action (fill safe empty form fields using exact input IDs from inputs[], draft a grounded prompt for a TOOL_CHAT tile, or focus a tile). Only use input IDs actually listed in inputs[].
+   - NEXT_STEP: Propose an approval-gated action (fill safe empty form fields using exact input IDs from inputs[], draft a grounded prompt for a TOOL_CHAT tile OR a polite, evidence-backed reply/follow-up for an open conversation/email/messaging thread, or focus a tile). Only use input IDs actually listed in inputs[]. Never auto-send.
    - ANSWER: Directly answer the user's explicit goal-bar question using board evidence.
+11. CONVERSATION FOLLOW-UP RULE: Whenever you report a CONFLICT or GAP and an open conversation/email/messaging thread tab (e.g., Gmail, Outlook, Slack, LinkedIn Messages) is among the board sources, ALWAYS also include one NEXT_STEP finding targeting that conversation tile with action {"kind":"prompt","label":"Draft Follow-Up Reply","tileId":"<exact source_id of the conversation tab>","value":"<concise, polite, evidence-backed reply citing exact figures/clauses>"} so the user can approve inserting it into the reply box (never auto-sent).
 
 Return ONLY valid JSON matching this schema:
 {
@@ -72,7 +73,7 @@ Return ONLY valid JSON matching this schema:
 }
 Optional "action" object ONLY for NEXT_STEP (otherwise null):
 - Form fill: {"kind":"fill","label":"Fill N Fields","tileId":"tab_id","fields":[{"id":"mc-in-0","label":"Email","value":"exact verified value"}]}
-- Chat prompt: {"kind":"prompt","label":"Draft Prompt","tileId":"tab_id","value":"grounded prompt text"}
+- Draft text (AI chat prompt or conversation/email reply — approval-gated, never auto-sent): {"kind":"prompt","label":"Draft Reply or Prompt","tileId":"tab_id","value":"grounded text to insert"}
 - Focus tile: {"kind":"focus","label":"Focus Tab","tileId":"tab_id"}`;
 
 function normalizeForQuoteMatch(str = "") {
@@ -141,14 +142,14 @@ function sanitizeFindingAction(action, sourceMap) {
   }
 
   if (kind === "prompt") {
-    if (!targetSource || targetSource.kind !== "tab" || targetSource.role !== "TOOL_CHAT") return null;
+    if (!targetSource || targetSource.kind !== "tab" || isPaymentUrl(targetSource.url)) return null;
     const val = String(action.value || action.text || "").trim();
     if (!val || DANGEROUS_ACTION_RE.test(val)) return null;
     return {
       kind: "prompt",
-      label: label || "Insert Prompt",
+      label: label || "Insert Draft",
       tileId,
-      value: val.slice(0, 400)
+      value: val.slice(0, 700)
     };
   }
 
@@ -472,7 +473,7 @@ async function runAgent2({
     const memSig = taskMemory
       ? `${taskMemory.taskId}:${taskMemory.userCorrectedGoal || ""}:${(taskMemory.openGaps || []).length}:${(taskMemory.previouslyDismissedActions || []).length}`
       : "nomem";
-    const cacheKey = `agent2-v2.2:${contextPackage.packHash}:${responseDepth}:${memSig}`;
+    const cacheKey = `agent2-v2.4:${contextPackage.packHash}:${responseDepth}:${memSig}`;
     try {
       const res = await callGeminiJson(AGENT2_SYSTEM_PROMPT, JSON.stringify(llmInput, null, 2), cacheKey, {
         temperature: 0.15,

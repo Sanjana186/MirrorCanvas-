@@ -383,12 +383,52 @@ async function fillFieldOnTile(tile, fieldId, value) {
   if (!tile || !tile.isAttached) return false;
   const safeId = String(fieldId || "").replace(/"/g, '\\"');
   const valStr = String(value ?? "");
+
+  // When inserting a draft reply/prompt with no specific fieldId, if no composer is open yet,
+  // auto-click a visible "Reply" button (e.g. Gmail/webmail thread) so the reply box opens first.
+  if (!safeId) {
+    const openedReply = await sendCdp(tile.tabId, "Runtime.evaluate", {
+      returnByValue: true,
+      expression: `(() => {
+        const vis = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 8 && r.height > 8;
+        };
+        const existing = Array.from(document.querySelectorAll('#prompt-textarea, [aria-label*="Message Body" i][contenteditable="true"], [role="textbox"][contenteditable="true"], [contenteditable="true"], textarea')).find(vis);
+        if (existing) return false;
+        const candidates = Array.from(document.querySelectorAll('button, [role="button"], [role="link"], span, a')).filter(vis);
+        const replyBtn = candidates.find((el) => {
+          const txt = (el.innerText || el.textContent || '').trim();
+          const aria = (el.getAttribute('aria-label') || '').trim();
+          return /^reply$/i.test(txt) || /^reply$/i.test(aria) || /^reply to /i.test(aria);
+        });
+        if (replyBtn) {
+          replyBtn.scrollIntoView({ block: 'center', behavior: 'instant' });
+          replyBtn.click();
+          return true;
+        }
+        return false;
+      })()`
+    }).catch(() => null);
+
+    if (openedReply && openedReply.result && openedReply.result.value === true) {
+      await new Promise((r) => setTimeout(r, 550));
+    }
+  }
+
   const prep = await sendCdp(tile.tabId, "Runtime.evaluate", {
     returnByValue: true,
     expression: `(() => {
+      const vis = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 8 && r.height > 8;
+      };
       let el = ${safeId ? `document.querySelector('[data-mc-id="${safeId}"]')` : "null"};
       if (!el) {
-        el = document.querySelector('#prompt-textarea, [contenteditable="true"], textarea, input[type="search"], input[type="text"]');
+        const composerList = document.querySelectorAll('#prompt-textarea, [aria-label*="Message Body" i][contenteditable="true"], [role="textbox"][contenteditable="true"], [contenteditable="true"], textarea');
+        el = Array.from(composerList).find(vis) || document.querySelector('input[type="search"], input[type="text"]');
       }
       if (!el) return { ok: false };
       el.scrollIntoView({ block: 'center', behavior: 'instant' });
