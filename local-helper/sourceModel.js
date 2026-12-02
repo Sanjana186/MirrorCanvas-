@@ -877,6 +877,7 @@ function buildTabSourceProfile(tile = {}, index = 0) {
           ? rawBlock.kind
           : "paragraph",
         viewportVisible: Boolean(rawBlock.viewportVisible),
+        isPrimaryViewportItem: Boolean(rawBlock.isPrimaryViewportItem),
         position: typeof rawBlock.position === "number" ? rawBlock.position : bIdx,
         readMethod: rawBlock.readMethod || "DOM",
         screenshotRegion: Array.isArray(rawBlock.screenshotRegion) ? rawBlock.screenshotRegion : undefined
@@ -1014,8 +1015,12 @@ function buildTabSourceProfile(tile = {}, index = 0) {
       focused: Boolean(tile.focused || tile.attention?.focused),
       selected: Boolean(selectedText || tile.attention?.selected),
       visible: tile.visible !== false,
+      scrollRatio: typeof tile.scrollRatio === "number" ? tile.scrollRatio : 0,
+      lastClickedText: tile.lastClickedText ? neutralizeUntrustedText(tile.lastClickedText).slice(0, 140) : "",
+      primaryItemSummary: tile.primaryItemSummary ? neutralizeUntrustedText(tile.primaryItemSummary).slice(0, 320) : "",
       lastInteractedAt: Number(tile.lastInteractedAt || tile.attention?.lastInteractedAt || 0)
     },
+    isFeedPage: Boolean(tile.domHints && tile.domHints.isFeedPage),
     screenshotBase64: tile.screenshotBase64 || null,
     updatedAt: Number(tile.updatedAt || Date.now())
   };

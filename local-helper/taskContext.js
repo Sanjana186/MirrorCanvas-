@@ -119,6 +119,19 @@ class TaskContextStore {
       suggestedActions: [],
       approvedActions: [],
       dismissedActions: [],
+      conversationHistory: [],
+      userConstraints: [],
+      structuredState: {
+        domain: null,
+        parameters: {},
+        facts: {},
+        confirmed: [],
+        inferred: [],
+        unverified: [],
+        selections: [],
+        timings: [],
+        unresolvedConstraints: []
+      },
       turnCount: 1,
       createdAt: now,
       updatedAt: now
@@ -127,6 +140,240 @@ class TaskContextStore {
     this.contexts.set(taskId, created);
     this.prune();
     return created;
+  }
+
+  getById(taskId) {
+    return taskId ? this.contexts.get(taskId) || null : null;
+  }
+
+  createConversationalTask(initialMessage = "") {
+    const now = Date.now();
+    const taskId = `task_${crypto.randomBytes(4).toString("hex")}`;
+    const created = {
+      taskId,
+      hypothesis: String(initialMessage || "New workspace goal").slice(0, 140),
+      objective: String(initialMessage || "").slice(0, 240),
+      userCorrectedGoal: null,
+      userConfirmed: true,
+      userRejectedHypothesis: false,
+      decisionCriteria: [],
+      openGaps: [],
+      resolvedGaps: [],
+      hasSufficientEvidence: false,
+      sufficiencyReason: "",
+      knownSourceIds: [],
+      activeSourceIds: [],
+      newlyAddedSources: [],
+      suggestedActions: [],
+      approvedActions: [],
+      dismissedActions: [],
+      conversationHistory: [],
+      userConstraints: [],
+      structuredState: {
+        domain: null,
+        parameters: {},
+        facts: {},
+        confirmed: [],
+        inferred: [],
+        unverified: [],
+        selections: [],
+        timings: [],
+        unresolvedConstraints: []
+      },
+      turnCount: 0,
+      createdAt: now,
+      updatedAt: now
+    };
+    this.contexts.set(taskId, created);
+    this.prune();
+    return created;
+  }
+
+  /**
+   * Generic structured-state merger (works for travel, PC builds, applications, etc.)
+   * Preserves provenance & separates confirmed, inferred, and unverified facts.
+   * NEVER overwrites a confirmed fact with an inferred guess.
+   */
+  mergeStructuredState(taskId, patch = {}) {
+    const ctx = this.contexts.get(taskId);
+    if (!ctx) return null;
+    if (!ctx.structuredState) {
+      ctx.structuredState = {
+        domain: null,
+        parameters: {},
+        facts: {},
+        confirmed: [],
+        inferred: [],
+        unverified: [],
+        selections: [],
+        timings: [],
+        unresolvedConstraints: []
+      };
+    }
+    const st = ctx.structuredState;
+    if (!st.facts) st.facts = {};
+    if (!Array.isArray(st.unverified)) st.unverified = [];
+    const now = Date.now();
+
+    if (patch.domain) {
+      st.domain = String(patch.domain).slice(0, 40);
+    }
+
+    // Provenance-aware facts merge: { key: { value, status: "confirmed"|"inferred"|"unverified", sourceId, sourceTitle } }
+    if (patch.facts && typeof patch.facts === "object") {
+      for (const [k, raw] of Object.entries(patch.facts)) {
+        if (!raw || typeof raw !== "object") continue;
+        const val = raw.value !== null && raw.value !== undefined ? String(raw.value).trim().slice(0, 140) : "";
+        const nextStatus = ["confirmed", "inferred", "unverified"].includes(raw.status) ? raw.status : "inferred";
+        const prev = st.facts[k];
+
+        // Never overwrite a confirmed fact with an inferred/unverified guess
+        if (prev && prev.status === "confirmed" && nextStatus !== "confirmed") {
+          continue;
+        }
+        if (!val && nextStatus !== "unverified") continue;
+
+        st.facts[k] = {
+          key: k,
+          value: val,
+          status: nextStatus,
+          sourceId: String(raw.sourceId || "user").slice(0, 80),
+          sourceTitle: String(raw.sourceTitle || "User message").slice(0, 120),
+          note: raw.note ? String(raw.note).slice(0, 160) : undefined,
+          updatedAt: now
+        };
+        if (val) {
+          st.parameters[k] = val;
+        }
+      }
+    }
+
+    if (patch.parameters && typeof patch.parameters === "object") {
+      for (const [k, v] of Object.entries(patch.parameters)) {
+        if (v !== null && v !== undefined && String(v).trim()) {
+          const cleanVal = String(v).trim().slice(0, 120);
+          const prev = st.facts[k];
+          const paramStatus = patch.parameterStatus === "inferred" ? "inferred" : "confirmed";
+          if (prev && prev.status === "confirmed" && paramStatus !== "confirmed") continue;
+          st.parameters[k] = cleanVal;
+          if (!patch.facts || !patch.facts[k]) {
+            st.facts[k] = {
+              key: k,
+              value: cleanVal,
+              status: paramStatus,
+              sourceId: String(patch.sourceId || "user").slice(0, 80),
+              sourceTitle: String(patch.sourceTitle || "User message").slice(0, 120),
+              updatedAt: now
+            };
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(patch.unverified)) {
+      const mergedUnv = [];
+      const seen = new Set();
+      for (const item of [...st.unverified, ...patch.unverified]) {
+        const text = typeof item === "string" ? item.trim() : String(item?.text || "").trim();
+        if (!text) continue;
+        const sig = normalizeSig(text);
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        mergedUnv.push(
+          typeof item === "string"
+            ? { text: text.slice(0, 160), sourceId: "system", updatedAt: now }
+            : {
+                text: text.slice(0, 160),
+                sourceId: String(item.sourceId || "system").slice(0, 80),
+                updatedAt: item.updatedAt || now
+              }
+        );
+      }
+      st.unverified = mergedUnv.slice(-10);
+    }
+
+    if (Array.isArray(patch.resolveUnverified) && patch.resolveUnverified.length > 0) {
+      const patterns = patch.resolveUnverified.map((p) => String(p).toLowerCase());
+      st.unverified = st.unverified.filter((u) => {
+        const low = String(u.text || u).toLowerCase();
+        return !patterns.some((pat) => low.includes(pat));
+      });
+    }
+
+    if (Array.isArray(patch.selections)) {
+      for (const sel of patch.selections) {
+        if (!sel || !sel.label) continue;
+        const idx = st.selections.findIndex(
+          (s) => s.category === sel.category && normalizeSig(s.label) === normalizeSig(sel.label)
+        );
+        const item = {
+          category: String(sel.category || "option").slice(0, 40),
+          label: String(sel.label).slice(0, 140),
+          details: String(sel.details || "").slice(0, 240),
+          sourceId: sel.sourceId || "user",
+          sourceTitle: sel.sourceTitle || sel.sourceId || "user",
+          confirmed: Boolean(sel.confirmed),
+          updatedAt: now
+        };
+        if (idx >= 0) st.selections[idx] = { ...st.selections[idx], ...item };
+        else st.selections.push(item);
+      }
+      st.selections = st.selections.slice(-12);
+    }
+    if (Array.isArray(patch.timings)) {
+      for (const t of patch.timings) {
+        if (!t || !t.label) continue;
+        const idx = st.timings.findIndex((x) => normalizeSig(x.label) === normalizeSig(t.label));
+        const item = {
+          label: String(t.label).slice(0, 60),
+          date: t.date ? String(t.date).slice(0, 30) : undefined,
+          time: t.time ? String(t.time).slice(0, 30) : undefined,
+          sourceId: t.sourceId || "board",
+          sourceTitle: t.sourceTitle || t.sourceId || "board",
+          confirmed: Boolean(t.confirmed),
+          updatedAt: now
+        };
+        if (idx >= 0) st.timings[idx] = { ...st.timings[idx], ...item };
+        else st.timings.push(item);
+      }
+      st.timings = st.timings.slice(-12);
+    }
+    if (Array.isArray(patch.unresolvedConstraints)) {
+      st.unresolvedConstraints = [
+        ...new Set([...st.unresolvedConstraints, ...patch.unresolvedConstraints.map(String)])
+      ].slice(-10);
+    }
+
+    // Recompute clean confirmed[] and inferred[] arrays from facts map
+    st.confirmed = Object.values(st.facts)
+      .filter((f) => f.status === "confirmed" && f.value)
+      .map((f) => ({ key: f.key, value: f.value, sourceId: f.sourceId, sourceTitle: f.sourceTitle }));
+    st.inferred = Object.values(st.facts)
+      .filter((f) => f.status === "inferred" && f.value)
+      .map((f) => ({ key: f.key, value: f.value, sourceId: f.sourceId, sourceTitle: f.sourceTitle, note: f.note }));
+
+    ctx.updatedAt = now;
+    return st;
+  }
+
+  appendConversationTurn(taskId, role, text, extras = {}) {
+    const ctx = this.contexts.get(taskId);
+    if (!ctx) return null;
+    ctx.conversationHistory = Array.isArray(ctx.conversationHistory) ? ctx.conversationHistory : [];
+    ctx.conversationHistory.push({
+      role: role === "assistant" ? "assistant" : "user",
+      text: String(text || "").slice(0, 1600),
+      at: Date.now(),
+      ...extras
+    });
+    if (ctx.conversationHistory.length > 24) {
+      ctx.conversationHistory = ctx.conversationHistory.slice(-24);
+    }
+    if (Array.isArray(extras.constraints) && extras.constraints.length > 0) {
+      ctx.userConstraints = [...new Set([...(ctx.userConstraints || []), ...extras.constraints.map(String)])].slice(0, 12);
+    }
+    ctx.updatedAt = Date.now();
+    return ctx;
   }
 
   /**
@@ -288,7 +535,9 @@ class TaskContextStore {
       hasSufficientEvidence: ctx.hasSufficientEvidence,
       newlyAddedSources: ctx.newlyAddedSources,
       previouslyApprovedActions: ctx.approvedActions.slice(-5).map((a) => a.title),
-      previouslyDismissedActions: ctx.dismissedActions.slice(-8).map((a) => a.title)
+      previouslyDismissedActions: ctx.dismissedActions.slice(-8).map((a) => a.title),
+      userConstraints: (ctx.userConstraints || []).slice(0, 10),
+      structuredState: ctx.structuredState || { parameters: {}, selections: [], timings: [], unresolvedConstraints: [] }
     };
   }
 

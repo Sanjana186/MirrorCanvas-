@@ -66,11 +66,16 @@ function textDiffRatio(prev = "", next = "") {
 
 async function extractTileSnapshot(tileId, tile) {
   if (!tile || !tile.isAttached) return null;
+  const lastClickX = tile.lastClick && Date.now() - tile.lastClick.at < 30000 ? tile.lastClick.x : -1;
+  const lastClickY = tile.lastClick && Date.now() - tile.lastClick.at < 30000 ? tile.lastClick.y : -1;
+
   const res = await sendCdp(tile.tabId, "Runtime.evaluate", {
     returnByValue: true,
     expression: `(() => {
       const vh = window.innerHeight || 800;
       const vw = window.innerWidth || 1000;
+      const clickX = ${lastClickX};
+      const clickY = ${lastClickY};
 
       // Light, fast visibility check (avoids getComputedStyle layout thrashing on hundreds of nodes)
       const isVisible = (el) => {
@@ -79,15 +84,24 @@ async function extractTileSnapshot(tileId, tile) {
         return r.width > 0 && r.height > 0;
       };
 
-      const isInViewport = (el) => {
-        if (!el) return false;
+      const viewportOverlapArea = (el) => {
+        if (!el) return 0;
         const r = el.getBoundingClientRect();
-        return r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+        const ox = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+        const oy = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+        return ox * oy;
       };
 
+      const isInViewport = (el) => viewportOverlapArea(el) > 0;
+
+      // Exclude navigation, footers, sidebars, logged-in identity rail chrome, and hidden UI
       const isChromeNoise = (el) => {
         if (!el || !el.closest) return false;
-        return Boolean(el.closest('nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"], .cookie-banner, #cookie-banner, [aria-hidden="true"]'));
+        return Boolean(
+          el.closest(
+            'nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"], [role="complementary"], .cookie-banner, #cookie-banner, [aria-hidden="true"], .scaffold-layout__sidebar, .scaffold-layout__aside, .feed-identity-module'
+          )
+        );
       };
 
       const getLabel = (el) => {
@@ -170,15 +184,63 @@ async function extractTileSnapshot(tileId, tile) {
       const hasFormElement = Boolean(document.querySelector('form'));
       const hasArticle = Boolean(document.querySelector('article, main'));
 
-      // 3. Structured Main-Content Blocks (Tables, Key-Values, Headings, Lists, Paragraphs — NOT top-truncated)
+      // 3. Content-Item Segmentation (Feed Posts / Cards / Articles) + Viewport-First Extraction
       const root = document.querySelector('main, article, [role="main"]') || document.body;
+      const clickedEl = clickX >= 0 && clickY >= 0 ? document.elementFromPoint(clickX, clickY) : null;
+      let selectedText = '';
+      let selectionAnchorEl = null;
+      try {
+        const sel = window.getSelection();
+        selectedText = String(sel || '').trim().slice(0, 400);
+        if (sel && sel.anchorNode) {
+          selectionAnchorEl = sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement;
+        }
+      } catch (_) {}
+
+      // Detect repeated feed/item containers so a social/news feed is segmented into individual items
+      const itemSelector = '[data-urn*="activity"], .feed-shared-update-v2, article, [role="article"], [data-testid="tweet"], shreddit-post';
+      let primaryItemEl = null;
+      let isFeedPage = false;
+      if (root) {
+        const itemCandidates = Array.from(root.querySelectorAll(itemSelector)).filter(
+          (el) => isVisible(el) && !isChromeNoise(el) && (el.innerText || '').trim().length >= 40
+        );
+        if (itemCandidates.length >= 2) {
+          isFeedPage = true;
+        }
+        if (itemCandidates.length >= 1) {
+          let bestScore = -1;
+          for (const item of itemCandidates) {
+            const area = viewportOverlapArea(item);
+            if (area <= 0) continue;
+            const r = item.getBoundingClientRect();
+            const centerDist = Math.abs((r.top + r.bottom) / 2 - vh / 2);
+            let score = area / Math.max(1, vw * vh) + Math.max(0, 1 - centerDist / vh) * 0.5;
+            if (selectionAnchorEl && item.contains(selectionAnchorEl)) score += 2.0;
+            if (clickedEl && item.contains(clickedEl)) score += 1.2;
+            if (score > bestScore) {
+              bestScore = score;
+              primaryItemEl = item;
+            }
+          }
+        }
+      }
+
+      const primaryItemSummary = primaryItemEl
+        ? (primaryItemEl.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 320)
+        : '';
+
+      // Extract structured blocks in PRIORITY ORDER:
+      //   (a) Primary visible item (exact post/card the user is viewing)
+      //   (b) Other visible viewport blocks
+      //   (c) Structured spec tables/key-values anywhere on the page
+      //   (d) Remaining offscreen context blocks
       const blocks = [];
       const seenTexts = new Set();
-      let currentHeading = '';
       let bIdx = 0;
       const MAX_BLOCKS = 90;
 
-      const pushBlock = (kind, text, el) => {
+      const pushBlock = (kind, text, el, headingCtx, isPrimary) => {
         if (bIdx >= MAX_BLOCKS) return;
         const clean = String(text || '').replace(/\\s+/g, ' ').trim();
         if (clean.length < 3) return;
@@ -189,27 +251,57 @@ async function extractTileSnapshot(tileId, tile) {
         blocks.push({
           blockId: 'dom-b' + bIdx,
           kind,
-          headingContext: currentHeading || undefined,
+          headingContext: headingCtx || undefined,
           text: clean.slice(0, 520),
           viewportVisible: el ? isInViewport(el) : false,
+          isPrimaryViewportItem: Boolean(isPrimary),
           position: bIdx,
           readMethod: 'DOM'
         });
       };
 
-      if (root) {
-        const walkerSelector = 'h1, h2, h3, h4, table tr, dl, p, li';
-        const nodes = root.querySelectorAll(walkerSelector);
-        for (const el of nodes) {
-          if (bIdx >= MAX_BLOCKS) break;
-          if (!isVisible(el) || isChromeNoise(el)) continue;
+      // (a) Extract the exact primary visible feed post / article item first!
+      if (primaryItemEl) {
+        const itemHeadingEl = primaryItemEl.querySelector('h1, h2, h3, h4, .update-components-actor__title, [dir="ltr"] strong');
+        const itemHeading = itemHeadingEl ? (itemHeadingEl.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 80) : 'Active Post';
+        const itemNodes = primaryItemEl.querySelectorAll('h1, h2, h3, h4, p, li, pre, code, .feed-shared-update-v2__description, .update-components-text');
+        let addedFromItem = 0;
+        for (const el of itemNodes) {
+          if (addedFromItem >= 24) break;
+          if (!isVisible(el)) continue;
+          const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+          if (txt.length < 12) continue;
           const tag = el.tagName.toLowerCase();
+          const kind = tag === 'li' ? 'list' : 'paragraph';
+          pushBlock(kind, txt, el, itemHeading, true);
+          addedFromItem += 1;
+        }
+        // Fallback if the feed post uses nested <span>/<div> without <p>
+        if (addedFromItem === 0 && primaryItemSummary.length >= 20) {
+          pushBlock('paragraph', (primaryItemEl.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 520), primaryItemEl, itemHeading, true);
+        }
+      }
+
+      // (b, c, d) Scan main content and bucket by viewport visibility & structural value
+      if (root) {
+        const walkerSelector = 'h1, h2, h3, h4, table tr, dl, pre, p, li';
+        const nodes = root.querySelectorAll(walkerSelector);
+        let currentHeading = '';
+        const inViewQueue = [];
+        const structQueue = [];
+        const offscreenQueue = [];
+
+        for (const el of nodes) {
+          if (!isVisible(el) || isChromeNoise(el)) continue;
+          if (primaryItemEl && primaryItemEl.contains(el)) continue;
+          const tag = el.tagName.toLowerCase();
+          const inView = isInViewport(el);
 
           if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4') {
             const hTxt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
             if (hTxt && hTxt.length <= 100) {
               currentHeading = hTxt;
-              pushBlock('paragraph', hTxt, el);
+              (inView ? inViewQueue : offscreenQueue).push({ kind: 'paragraph', text: hTxt, el, heading: currentHeading });
             }
           } else if (tag === 'tr') {
             const cells = Array.from(el.querySelectorAll('th, td'))
@@ -217,36 +309,59 @@ async function extractTileSnapshot(tileId, tile) {
               .filter(Boolean);
             if (cells.length >= 2) {
               const rowTxt = cells.length === 2 ? (cells[0] + ': ' + cells[1]) : cells.join(' | ');
-              pushBlock(cells.length === 2 ? 'key_value' : 'table_row', rowTxt, el);
+              const kind = cells.length === 2 ? 'key_value' : 'table_row';
+              (inView ? inViewQueue : structQueue).push({ kind, text: rowTxt, el, heading: currentHeading });
             }
           } else if (tag === 'dl') {
-            const dts = el.querySelectorAll('dt');
-            dts.forEach((dt) => {
+            el.querySelectorAll('dt').forEach((dt) => {
               const dd = dt.nextElementSibling;
               if (dd && dd.tagName.toLowerCase() === 'dd') {
                 const k = (dt.innerText || '').replace(/\\s+/g, ' ').trim();
                 const v = (dd.innerText || '').replace(/\\s+/g, ' ').trim();
-                if (k && v) pushBlock('key_value', k + ': ' + v, dt);
+                if (k && v) (inView ? inViewQueue : structQueue).push({ kind: 'key_value', text: k + ': ' + v, el: dt, heading: currentHeading });
               }
             });
+          } else if (tag === 'pre') {
+            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (txt.length >= 16) {
+              (inView ? inViewQueue : offscreenQueue).push({ kind: 'paragraph', text: txt, el, heading: currentHeading || 'Code' });
+            }
           } else if (tag === 'li') {
             if (el.closest('nav, header, footer')) continue;
             const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
             if (txt.length >= 10 && txt.length <= 400) {
-              pushBlock('list', txt, el);
+              (inView ? inViewQueue : offscreenQueue).push({ kind: 'list', text: txt, el, heading: currentHeading });
             }
           } else if (tag === 'p') {
             const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
             if (txt.length >= 16) {
-              pushBlock('paragraph', txt, el);
+              (inView ? inViewQueue : offscreenQueue).push({ kind: 'paragraph', text: txt, el, heading: currentHeading });
             }
           }
         }
+
+        // Pack viewport blocks first, then structured tables/specs, then remaining offscreen blocks
+        for (const item of inViewQueue) {
+          if (bIdx >= MAX_BLOCKS) break;
+          pushBlock(item.kind, item.text, item.el, item.heading, !primaryItemEl);
+        }
+        for (const item of structQueue) {
+          if (bIdx >= MAX_BLOCKS) break;
+          pushBlock(item.kind, item.text, item.el, item.heading, false);
+        }
+        // On multi-post feeds, keep offscreen feed noise minimal so the active visible post dominates
+        const offscreenCap = isFeedPage ? Math.min(MAX_BLOCKS, bIdx + 10) : MAX_BLOCKS;
+        for (const item of offscreenQueue) {
+          if (bIdx >= offscreenCap) break;
+          pushBlock(item.kind, item.text, item.el, item.heading, false);
+        }
       }
 
-      // Fast text summary WITHOUT deep cloneNode(true) reflow on massive pages
+      // Fast text summary centered on active viewport item (not top-of-feed sidebar chrome!)
       let cleanText = '';
-      if (root) {
+      if (primaryItemEl) {
+        cleanText = (primaryItemEl.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 4500);
+      } else if (root) {
         cleanText = (root.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 4500);
       }
 
@@ -289,11 +404,9 @@ async function extractTileSnapshot(tileId, tile) {
         actions.push({ id: mcId, tag: el.tagName.toLowerCase(), text: txt });
       });
 
-      // 6. Attention signals (selected text & focused field)
-      let selectedText = '';
-      try {
-        selectedText = String(window.getSelection() || '').trim().slice(0, 400);
-      } catch (_) {}
+      const docH = Math.max(1, (document.documentElement.scrollHeight || 1) - vh);
+      const scrollRatio = Number(Math.max(0, Math.min(1, (window.scrollY || 0) / docH)).toFixed(2));
+      const lastClickedText = clickedEl ? (clickedEl.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 140) : '';
 
       const tableCount = document.querySelectorAll('table').length;
       const cardCount = document.querySelectorAll('[class*="product" i], [class*="card" i], [data-component-type="s-search-result"]').length;
@@ -306,6 +419,9 @@ async function extractTileSnapshot(tileId, tile) {
         structuredData,
         structuredTypes,
         selectedText,
+        lastClickedText,
+        primaryItemSummary,
+        scrollRatio,
         inputs,
         actions,
         domHints: {
@@ -318,6 +434,7 @@ async function extractTileSnapshot(tileId, tile) {
           hasChatComposer,
           hasFormElement,
           hasArticle,
+          isFeedPage,
           tableCount,
           cardCount,
           domEmpty: cleanText.replace(/\\s+/g, '').length < 30 && blocks.length === 0
@@ -333,13 +450,14 @@ function buildMeaningfulSnapshotSig(snap) {
   if (!snap) return "";
   const url = String(snap.url || "");
   const title = String(snap.title || "");
+  const primarySig = String(snap.primaryItemSummary || "").slice(0, 140);
   const inputSig = (snap.inputs || []).map((i) => `${i.label}=${i.value}`).join("|");
   const structSig = (snap.blocks || [])
-    .filter((b) => b.kind === "table_row" || b.kind === "key_value" || b.kind === "form")
-    .slice(0, 20)
-    .map((b) => b.text)
+    .filter((b) => b.isPrimaryViewportItem || b.kind === "table_row" || b.kind === "key_value" || b.kind === "form")
+    .slice(0, 15)
+    .map((b) => b.text.slice(0, 80))
     .join("|");
-  return `${url}::${title}::${inputSig}::${structSig}::${snap.selectedText || ""}`;
+  return `${url}::${title}::${primarySig}::${inputSig}::${structSig}::${snap.selectedText || ""}`;
 }
 
 async function collectAndSendSnapshots(force = false) {
@@ -561,6 +679,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
       }
     }
     if (changeInfo.status === "complete") {
+      if (activePort) {
+        try {
+          activePort.postMessage({ type: "TILE_LOAD_COMPLETE", tileId, url: tile.url });
+        } catch (_) {}
+      }
       // Capture an immediate frame when navigation finishes so clicked links render without needing a scroll
       setTimeout(() => {
         sendCdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 70 }).then((res) => {
@@ -653,6 +776,7 @@ chrome.runtime.onConnect.addListener((port) => {
       const mode = msg.mode || "desktop";
       const width = msg.width || (mode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width);
       const height = msg.height || (mode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height);
+      const dpr = Math.min(2, Math.max(1, Number(msg.dpr) || 1));
 
       // Open as a tab in the current Chrome window (avoids Windows native window occlusion stalling paint)
       const tab = await chrome.tabs.create({ url: "about:blank", active: false });
@@ -679,6 +803,7 @@ chrome.runtime.onConnect.addListener((port) => {
         mode,
         width,
         height,
+        dpr,
         lastFrameAt: 0,
         lastText: ""
       });
@@ -711,7 +836,7 @@ chrome.runtime.onConnect.addListener((port) => {
       await sendCdp(tabId, "Emulation.setDeviceMetricsOverride", {
         width,
         height,
-        deviceScaleFactor: 1,
+        deviceScaleFactor: dpr,
         mobile: mode !== "desktop",
         fitWindow: false
       });
@@ -724,7 +849,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
       await sendCdp(tabId, "Page.startScreencast", {
         format: "jpeg",
-        quality: 60,
+        quality: 82,
         everyNthFrame: 1
       });
 
@@ -783,7 +908,7 @@ chrome.runtime.onConnect.addListener((port) => {
       Promise.all(sites.map((site) => spawnSingleTile(site))).catch(() => {});
     }
 
-    // 1b. TOGGLE / RESIZE VIEWPORT (Mobile vs Desktop or custom size)
+    // 1b. TOGGLE / RESIZE VIEWPORT (Mobile vs Desktop or custom size — preserves HiDPI & never reloads on auto-layout!)
     if (msg.type === "SET_VIEWPORT") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -791,27 +916,31 @@ chrome.runtime.onConnect.addListener((port) => {
         const mode = msg.mode || tile.mode;
         const width = msg.width || (mode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width);
         const height = msg.height || (mode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height);
-        const modeSwitched = prevMode !== mode;
+        const dpr = Math.min(2, Math.max(1, Number(msg.dpr) || tile.dpr || 1));
+        const modeSwitched = prevMode !== mode && Boolean(msg.explicitModeSwitch);
 
         tile.mode = mode;
         tile.width = width;
         tile.height = height;
+        tile.dpr = dpr;
         tile.nativeJumped = false;
 
         try {
-          if (mode === "desktop") {
-            await sendCdp(tile.tabId, "Emulation.setUserAgentOverride", { userAgent: "" });
-          } else {
-            await sendCdp(tile.tabId, "Emulation.setUserAgentOverride", {
-              userAgent: MOBILE_UA,
-              platform: "Linux armv8l"
-            });
+          if (modeSwitched) {
+            if (mode === "desktop") {
+              await sendCdp(tile.tabId, "Emulation.setUserAgentOverride", { userAgent: "" });
+            } else {
+              await sendCdp(tile.tabId, "Emulation.setUserAgentOverride", {
+                userAgent: MOBILE_UA,
+                platform: "Linux armv8l"
+              });
+            }
           }
 
           await sendCdp(tile.tabId, "Emulation.setDeviceMetricsOverride", {
             width,
             height,
-            deviceScaleFactor: 1,
+            deviceScaleFactor: dpr,
             mobile: mode !== "desktop",
             fitWindow: false
           });
@@ -823,7 +952,7 @@ chrome.runtime.onConnect.addListener((port) => {
             configuration: mode !== "desktop" ? "mobile" : "desktop"
           });
 
-          // If mode switched (Mobile <-> Desktop), reload or navigate to get server-rendered layout
+          // Only reload when the user EXPLICITLY clicked Phone <-> Desktop toggle (never on auto-resize!)
           if (modeSwitched) {
             const tab = await chrome.tabs.get(tile.tabId).catch(() => null);
             if (tab && tab.url) {
@@ -839,9 +968,10 @@ chrome.runtime.onConnect.addListener((port) => {
             }
           }
 
-          // Trigger immediate frame capture
-          sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 80 }).then((res) => {
+          // Trigger immediate crisp frame capture
+          sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 82 }).then((res) => {
             if (res && res.data) {
+              tile.lastFrameAt = Date.now();
               port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
             }
           }).catch(() => {});
@@ -869,17 +999,15 @@ chrome.runtime.onConnect.addListener((port) => {
       await cleanupAllTiles();
     }
 
-    // Single-flight, debounced frame capture — NEVER stacks concurrent Page.captureScreenshot calls!
-    function requestFreshFrame(tileId, tile, delayMs = 70) {
+    // Single-flight, paced frame capture — paints smoothly during scroll/typing without stacking CDP calls
+    function requestFreshFrame(tileId, tile, delayMs = 55, forceLive = false) {
       if (!tile || !tile.isAttached) return;
-      if (tile.frameTimer) clearTimeout(tile.frameTimer);
-      tile.frameTimer = setTimeout(() => {
-        tile.frameTimer = null;
+      const runCapture = () => {
         if (!tile.isAttached || tile.capturingFrame) return;
-        // Skip screenshot if Page.startScreencast ALREADY delivered a fresh frame recently
-        if (Date.now() - (tile.lastFrameAt || 0) < 90) return;
+        const sinceLast = Date.now() - (tile.lastFrameAt || 0);
+        if (!forceLive && sinceLast < 85) return;
         tile.capturingFrame = true;
-        sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 58 })
+        sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 80 })
           .then((res) => {
             if (res && res.data && activePort) {
               tile.lastFrameAt = Date.now();
@@ -890,10 +1018,68 @@ chrome.runtime.onConnect.addListener((port) => {
           .finally(() => {
             tile.capturingFrame = false;
           });
+      };
+
+      // During continuous scrolling/typing, allow paced live updates every ~110ms instead of waiting until idle
+      if (forceLive && !tile.capturingFrame && Date.now() - (tile.lastFrameAt || 0) >= 110) {
+        runCapture();
+      }
+      if (tile.frameTimer) clearTimeout(tile.frameTimer);
+      tile.frameTimer = setTimeout(() => {
+        tile.frameTimer = null;
+        runCapture();
       }, delayMs);
     }
 
-    // 3. RELAY CLICKS (Instant CDP mouse dispatch — zero double-click, zero screenshot flood)
+    // 3a. REAL 1:1 DESKTOP POINTER EVENTS (hover, mousedown, drag-select, mouseup — fixes dropdowns & date pickers!)
+    if (msg.type === "POINTER_EVENT") {
+      const tile = activeTiles.get(msg.tileId);
+      if (tile && tile.isAttached) {
+        if (tile.nativeJumped) await restoreSpatialViewport(tile);
+        const curW = tile.width || DESKTOP_VIEWPORT.width;
+        const curH = tile.height || DESKTOP_VIEWPORT.height;
+        const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
+        const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
+        const pType = msg.pointerType;
+
+        if (pType === "mouseMoved") {
+          sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
+            type: "mouseMoved",
+            x,
+            y,
+            buttons: Number(msg.buttons) || 0,
+            modifiers: Number(msg.modifiers) || 0
+          }).catch(() => {});
+          if (msg.buttons) requestFreshFrame(msg.tileId, tile, 65, true);
+        } else if (pType === "mousePressed") {
+          tile.lastClick = { x, y, at: Date.now() };
+          sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
+            type: "mousePressed",
+            x,
+            y,
+            button: msg.button || "left",
+            buttons: Number(msg.buttons) || 1,
+            clickCount: Number(msg.clickCount) || 1,
+            modifiers: Number(msg.modifiers) || 0
+          }).catch(() => {});
+          requestFreshFrame(msg.tileId, tile, 70, true);
+        } else if (pType === "mouseReleased") {
+          sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
+            type: "mouseReleased",
+            x,
+            y,
+            button: msg.button || "left",
+            buttons: 0,
+            clickCount: Number(msg.clickCount) || 1,
+            modifiers: Number(msg.modifiers) || 0
+          }).catch(() => {});
+          requestFreshFrame(msg.tileId, tile, 90, true);
+          scheduleSnapshot(1400, false);
+        }
+      }
+    }
+
+    // 3. RELAY CLICKS (Legacy fallback)
     if (msg.type === "CLICK") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -903,15 +1089,17 @@ chrome.runtime.onConnect.addListener((port) => {
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
 
+        tile.lastClick = { x, y, at: Date.now() };
         sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y }).catch(() => {});
         sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }).catch(() => {});
         sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }).catch(() => {});
 
-        requestFreshFrame(msg.tileId, tile, 120);
+        requestFreshFrame(msg.tileId, tile, 90, true);
+        scheduleSnapshot(1400, false);
       }
     }
 
-    // 4. RELAY SCROLL (Pure non-blocking CDP mouseWheel + single debounced trailing frame refresh)
+    // 4. RELAY SCROLL (Pure non-blocking CDP mouseWheel + paced live frame refresh + debounced viewport snapshot)
     if (msg.type === "SCROLL") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -922,6 +1110,7 @@ chrome.runtime.onConnect.addListener((port) => {
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
 
+        // Keep hover target synced for nested scroll containers (modals, airport dropdowns, sidebars)
         sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
           type: "mouseWheel",
           x,
@@ -930,7 +1119,8 @@ chrome.runtime.onConnect.addListener((port) => {
           deltaY: scrollY
         }).catch(() => {});
 
-        requestFreshFrame(msg.tileId, tile, 75);
+        requestFreshFrame(msg.tileId, tile, 65, true);
+        scheduleSnapshot(1200, false);
       }
     }
 
@@ -948,19 +1138,27 @@ chrome.runtime.onConnect.addListener((port) => {
           type: msg.touchType,
           touchPoints: points
         }).catch(() => {});
-        requestFreshFrame(msg.tileId, tile, 90);
+        requestFreshFrame(msg.tileId, tile, 75, true);
       }
     }
 
-    // 6. RELAY KEYBOARD (Instant non-blocking CDP key dispatch + debounced visual update)
+    // 6. RELAY KEYBOARD (Instant non-blocking CDP key dispatch with full modifiers + live visual feedback)
     if (msg.type === "KEY") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
+        const modifiers = Number(msg.modifiers) || 0;
         const isEnter = msg.key === "Enter" || msg.keyCode === 13;
-        const isBackspace = msg.key === "Backspace" || msg.keyCode === 8;
+        const keyBase = {
+          key: msg.key,
+          code: msg.code,
+          modifiers,
+          windowsVirtualKeyCode: msg.keyCode,
+          nativeVirtualKeyCode: msg.keyCode
+        };
 
         if (isEnter) {
           sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            ...keyBase,
             type: "keyDown",
             key: "Enter",
             code: "Enter",
@@ -970,62 +1168,36 @@ chrome.runtime.onConnect.addListener((port) => {
             unmodifiedText: "\r"
           }).catch(() => {});
           sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            ...keyBase,
             type: "keyUp",
             key: "Enter",
             code: "Enter",
             windowsVirtualKeyCode: 13,
             nativeVirtualKeyCode: 13
           }).catch(() => {});
-        } else if (isBackspace) {
+        } else if (msg.text && !(modifiers & 2) && !(modifiers & 4)) {
           sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
+            ...keyBase,
             type: "keyDown",
-            key: "Backspace",
-            code: "Backspace",
-            windowsVirtualKeyCode: 8,
-            nativeVirtualKeyCode: 8
-          }).catch(() => {});
-          sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-            type: "keyUp",
-            key: "Backspace",
-            code: "Backspace",
-            windowsVirtualKeyCode: 8,
-            nativeVirtualKeyCode: 8
-          }).catch(() => {});
-        } else if (msg.text) {
-          sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-            type: "keyDown",
-            key: msg.key,
-            code: msg.code,
-            windowsVirtualKeyCode: msg.keyCode,
-            nativeVirtualKeyCode: msg.keyCode,
             text: msg.text,
             unmodifiedText: msg.text
           }).catch(() => {});
           sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-            type: "keyUp",
-            key: msg.key,
-            code: msg.code,
-            windowsVirtualKeyCode: msg.keyCode,
-            nativeVirtualKeyCode: msg.keyCode
+            ...keyBase,
+            type: "keyUp"
           }).catch(() => {});
         } else {
           sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-            type: "keyDown",
-            key: msg.key,
-            code: msg.code,
-            windowsVirtualKeyCode: msg.keyCode,
-            nativeVirtualKeyCode: msg.keyCode
+            ...keyBase,
+            type: "keyDown"
           }).catch(() => {});
           sendCdp(tile.tabId, "Input.dispatchKeyEvent", {
-            type: "keyUp",
-            key: msg.key,
-            code: msg.code,
-            windowsVirtualKeyCode: msg.keyCode,
-            nativeVirtualKeyCode: msg.keyCode
+            ...keyBase,
+            type: "keyUp"
           }).catch(() => {});
         }
 
-        requestFreshFrame(msg.tileId, tile, 85);
+        requestFreshFrame(msg.tileId, tile, 65, true);
       }
     }
 
@@ -1034,7 +1206,7 @@ chrome.runtime.onConnect.addListener((port) => {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached && msg.text) {
         sendCdp(tile.tabId, "Input.insertText", { text: msg.text }).catch(() => {});
-        requestFreshFrame(msg.tileId, tile, 85);
+        requestFreshFrame(msg.tileId, tile, 65, true);
       }
     }
 
@@ -1111,6 +1283,173 @@ chrome.runtime.onConnect.addListener((port) => {
               reason: "capture_failed"
             });
           });
+      }
+    }
+
+    // 11b. GENERIC NON-SUBMITTING SEARCH FORM ASSIST (Populates editable search fields ONLY — NEVER submits/books/pays)
+    if (msg.type === "ASSIST_SEARCH_FORM" && msg.tileId) {
+      const tile = activeTiles.get(msg.tileId);
+      const searchParams = msg.searchParams && typeof msg.searchParams === "object" ? msg.searchParams : {};
+      if (!tile || !tile.isAttached) {
+        port.postMessage({
+          type: "ASSIST_SEARCH_RESULT",
+          tileId: msg.tileId,
+          siteName: msg.siteName || "",
+          filled: [],
+          manualRequired: Object.entries(searchParams).map(([k, v]) => ({ key: k, value: v, reason: "tab_not_attached" })),
+          blockedReason: "Tab is no longer attached"
+        });
+      } else {
+        const evalRes = await sendCdp(tile.tabId, "Runtime.evaluate", {
+          returnByValue: true,
+          expression: `(() => {
+            const params = ${JSON.stringify(searchParams)};
+            const pageTitle = document.title || '';
+            const bodyTxt = (document.body ? document.body.innerText : '').slice(0, 1200);
+
+            // Detect anti-bot / access-denied / captcha walls honestly
+            let blockedReason = null;
+            if (/access\\s*denied|forbidden|just\\s*a\\s*moment|verify\\s*you\\s*are\\s*human|captcha|robot/i.test(pageTitle + ' ' + bodyTxt.slice(0, 400))) {
+              blockedReason = 'The site displayed a verification or access-control screen.';
+            }
+
+            const isVis = (el) => {
+              if (!el) return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 12 && r.height > 10;
+            };
+
+            const getFieldMeta = (el) => {
+              let lbl = '';
+              if (el.id) {
+                const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                if (l && l.innerText) lbl = l.innerText.trim();
+              }
+              const wrap = el.closest ? el.closest('label') : null;
+              if (!lbl && wrap && wrap.innerText) lbl = wrap.innerText.trim();
+              const prev = el.previousElementSibling;
+              const prevTxt = prev && prev.innerText && prev.innerText.trim().length <= 45 ? prev.innerText.trim() : '';
+              // Also check immediate parent wrapper text (common in airline/OTA React field wrappers)
+              const parentLbl =
+                el.parentElement && el.parentElement.querySelector
+                  ? el.parentElement.querySelector('label, span, p, div[class*="label" i]')
+                  : null;
+              const parentTxt =
+                parentLbl && parentLbl !== el && parentLbl.innerText && parentLbl.innerText.trim().length <= 40
+                  ? parentLbl.innerText.trim()
+                  : '';
+              return [
+                lbl,
+                el.getAttribute('aria-label') || '',
+                el.getAttribute('aria-placeholder') || '',
+                el.getAttribute('placeholder') || '',
+                el.getAttribute('name') || '',
+                el.id || '',
+                prevTxt,
+                parentTxt
+              ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+            };
+
+            const PATTERNS = {
+              origin: /\\b(from|origin|source|depart(?:ing|ure)?(?:\\s*city|\\s*from)?)\\b/i,
+              destination: /\\b(to|destination|going\\s*to|where\\s*are\\s*you\\s*going|arrival|city|location)\\b/i,
+              date: /\\b(depart(?:ure)?\\s*date|travel\\s*date|check[\\s-]?in|onward|date)\\b/i,
+              returnDate: /\\b(return(?:\\s*date)?|check[\\s-]?out)\\b/i,
+              guests: /\\b(guest|passenger|travell?er|adult|room)\\b/i,
+              query: /\\b(search|find|query|keyword|what\\s*are\\s*you\\s*looking)\\b/i
+            };
+
+            const candidates = Array.from(document.querySelectorAll('input, textarea, [role="combobox"]')).filter((el) => {
+              if (!isVis(el) || el.disabled) return false;
+              const t = (el.getAttribute('type') || '').toLowerCase();
+              if (['hidden', 'submit', 'button', 'checkbox', 'radio', 'password', 'file'].includes(t)) return false;
+              const meta = getFieldMeta(el);
+              if (/(password|card|cvv|cvc|otp|pin|aadhaar)/i.test(meta)) return false;
+              return true;
+            });
+
+            const usedEls = new Set();
+            const filled = [];
+            const manualRequired = [];
+
+            const setNativeValue = (el, val) => {
+              el.scrollIntoView({ block: 'center', behavior: 'instant' });
+              el.focus();
+              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+              if (desc && desc.set) desc.set.call(el, String(val));
+              else el.value = String(val);
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+            };
+
+            for (const [key, rawVal] of Object.entries(params)) {
+              if (rawVal === null || rawVal === undefined || !String(rawVal).trim()) continue;
+              const val = String(rawVal).trim();
+              const re = PATTERNS[key];
+              let matchEl = null;
+              let matchMeta = '';
+
+              for (const el of candidates) {
+                if (usedEls.has(el)) continue;
+                const meta = getFieldMeta(el);
+                const t = (el.getAttribute('type') || '').toLowerCase();
+                if ((re && re.test(meta)) || (key === 'query' && t === 'search')) {
+                  matchEl = el;
+                  matchMeta = meta;
+                  break;
+                }
+              }
+
+              if (!matchEl) {
+                manualRequired.push({
+                  key,
+                  value: val,
+                  reason: 'uses a custom dropdown/picker or was not exposed as a standard editable input'
+                });
+                continue;
+              }
+
+              if (matchEl.readOnly || matchEl.getAttribute('readonly') !== null) {
+                manualRequired.push({
+                  key,
+                  value: val,
+                  reason: 'field is read-only (custom calendar or autocomplete selector requires manual click)'
+                });
+                continue;
+              }
+
+              try {
+                setNativeValue(matchEl, val);
+                usedEls.add(matchEl);
+                filled.push({ key, value: val, fieldLabel: matchMeta.slice(0, 50) || key });
+              } catch (_) {
+                manualRequired.push({
+                  key,
+                  value: val,
+                  reason: 'page script blocked programmatic input'
+                });
+              }
+            }
+
+            return { pageTitle, url: location.href, filled, manualRequired, blockedReason };
+          })()`
+        });
+
+        const val = evalRes && evalRes.result ? evalRes.result.value : null;
+        requestFreshFrame(msg.tileId, tile, 150);
+        scheduleSnapshot(1400, false);
+
+        port.postMessage({
+          type: "ASSIST_SEARCH_RESULT",
+          tileId: msg.tileId,
+          siteName: msg.siteName || "",
+          pageTitle: val?.pageTitle || "",
+          url: val?.url || tile.url,
+          filled: Array.isArray(val?.filled) ? val.filled : [],
+          manualRequired: Array.isArray(val?.manualRequired) ? val.manualRequired : [],
+          blockedReason: val?.blockedReason || null
+        });
       }
     }
 

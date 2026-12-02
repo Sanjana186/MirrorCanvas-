@@ -14,6 +14,7 @@
 
 const { isSensitiveFieldLabel, isPaymentUrl } = require("./sourceModel");
 const { labelsAreComparable } = require("./agent1");
+const { evaluateDeterministicTravelTimingConflicts } = require("./travelConflicts");
 
 const DANGEROUS_ACTION_RE =
   /\b(pay\b|place\s*order|buy\s*now|confirm\s*(?:order|payment|booking)|complete\s*(?:order|purchase|payment)|checkout|submit\s*payment|transfer\s*money|authorize\s*payment|auto[\s-]?submit)\b/i;
@@ -38,7 +39,13 @@ CRITICAL SAFETY, GROUNDING & PROACTIVITY RULES:
    - When responseDepth is "detailed" (user typed an explicit goal/question): give a thorough, well-structured ANSWER or COMPARISON (up to ~1200 chars, using clear line breaks / bullet points covering differences, practical implications, missing info, and a concrete recommendation).
    - When responseDepth is "concise" (passive background update): keep each finding crisp and scannable (1-2 short sentences, <= 240 chars).
 9. If ANY source has readability.status "PARTIAL" or "UNREADABLE", explicitly qualify checkedSummary and relevant findings to explain what could not be read.
-10. Supported finding types:
+10. TEMPORAL & PRACTICALITY REASONING (especially across bookings, flights, hotels, appointments, or schedules):
+   - Never assume two times are compatible just because their clock values look reasonable. Account for real-world transit/exit/check-in buffers (e.g., airport exit + hotel transfer ~45-90 min; return airport arrival buffer ~2 hrs + transfer).
+   - For late-night arrivals (e.g., 10 PM - 2 AM) vs afternoon check-in (e.g., 2 PM), NEVER assume late check-in or 24-hour front desk is available unless explicitly stated in the source blocks—flag it as a **potential issue requiring verification (unverified)**!
+   - For early-morning departures (e.g., 8 AM flight) vs standard checkout (e.g., 11 AM), explain that standard checkout is NOT a conflict, but calculate the real early-morning departure time (e.g., ~5:00-5:30 AM hotel exit) and note early checkout / airport transfer arrangements to verify.
+   - Always check whether overnight flights or midnight rollovers mean hotel dates actually cover the arrival night.
+   - Clearly distinguish: (a) Confirmed incompatibilities, (b) Potential issues requiring verification (explicitly label unverified facts as unknown), and (c) Practical arrangements (early check-in, late check-in hold, luggage drop).
+11. Supported finding types:
    - CONFLICT: Two comparable sources genuinely disagree on the same concept.
    - COMPARISON: Compare options on task-relevant criteria, explain practical trade-offs, and recommend with evidence.
    - GAP: Critical decision info, requirement, or source is missing/unverified from the current board.
@@ -536,6 +543,39 @@ async function runAgent2({
     for (const f of verifiedFindings) {
       if (!/partial|unreadable|could not be read|incomplete|only visible/i.test(`${f.message} ${f.reason}`)) {
         f.qualification = limitations[0];
+      }
+    }
+  }
+
+  // Stage 2: Merge deterministic provenance-backed Flight <-> Hotel timing conflict checks
+  const detTimingFindings = evaluateDeterministicTravelTimingConflicts(contextPackage);
+  if (detTimingFindings.length > 0) {
+    for (const tf of detTimingFindings) {
+      const tfLow = `${tf.title} ${tf.message}`.toLowerCase();
+      const alreadyCovered = verifiedFindings.some((vf) => {
+        const vfLow = `${vf.title} ${vf.message}`.toLowerCase();
+        if (tf.title.includes("Late-Night") && /late[\s-]?night|24[\s-]?hour|midnight|late\s+check-?in/.test(vfLow)) return true;
+        if (tf.title.includes("Early-Morning") && /early[\s-]?morning|5:00|5:15|5:30|airport\s*transfer/.test(vfLow)) return true;
+        if (tf.title.includes("Check-In Date Misses") && /date\s*mismatch|check-?in\s*date|arrival\s*night|misses/.test(vfLow)) return true;
+        if (tf.title.includes("Check-Out Ends Before") && /date\s*mismatch|departure\s*night|check-?out.*before|uncovered\s*night/.test(vfLow)) return true;
+        return tfLow.slice(0, 32) === vfLow.slice(0, 32);
+      });
+      if (!alreadyCovered) {
+        verifiedFindings.unshift(tf);
+      } else {
+        // Enrich existing LLM finding with explicit status & nextStep if missing
+        const match = verifiedFindings.find((vf) => {
+          const vfLow = `${vf.title} ${vf.message}`.toLowerCase();
+          return (
+            (tf.title.includes("Late-Night") && /late[\s-]?night|24[\s-]?hour|midnight|late\s+check-?in/.test(vfLow)) ||
+            (tf.title.includes("Early-Morning") && /early[\s-]?morning|5:00|5:15|5:30|airport\s*transfer/.test(vfLow)) ||
+            ((tf.title.includes("Check-In Date Misses") || tf.title.includes("Check-Out Ends Before")) && /date\s*mismatch/.test(vfLow))
+          );
+        });
+        if (match) {
+          if (!match.status) match.status = tf.status;
+          if (!match.nextStep) match.nextStep = tf.nextStep;
+        }
       }
     }
   }
