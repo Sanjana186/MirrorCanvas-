@@ -251,14 +251,14 @@ function detectTripPlanningObjective(userMsg = "", existingParams = {}) {
   if (isDirectSiteOrSearchCommand) return null;
 
   const isTripStatement =
-    /\b(plan(?:ning)?\s+(?:a\s+)?(?:trip|vacation|holiday|travel|getaway)|going\s+(?:on\s+a\s+)?trip|trip\s+from|travel(?:ling|ing)?\s+(?:from|to)|my\s+(?:return|departure|check-?in|check-?out)\s+date|staying\s+in|visiting|change\s+(?:my\s+|our\s+|the\s+)?destination\s+to|let'?s\s+go\s+to\s+.+\s+instead|switch\s+(?:destination|trip)\s+to)\b/i.test(msg);
+    /\b(plan(?:ning)?\s+(?:a\s+)?(?:trip|vacation|holiday|travel|getaway)|trip\s+plan(?:ning)?|going\s+(?:on\s+a\s+)?trip|trip\s+(?:from|to|in|for)|travel(?:ling|ing)?\s+(?:from|to)|my\s+(?:return|departure|check-?in|check-?out)\s+date|staying\s+in|visiting|change\s+(?:my\s+|our\s+|the\s+)?destination\s+to|let'?s\s+go\s+to\s+.+\s+instead|switch\s+(?:destination|trip)\s+to)\b/i.test(msg);
   if (!isTripStatement) return null;
 
   const fromTo = msg.match(
     /\bfrom\s+([A-Za-z][A-Za-z\s]{1,26}?)\s+to\s+([A-Za-z][A-Za-z\s]{1,26}?)(?=\s+(?:from|on|for|between|starting|in)|,|\.|$)/i
   );
   const toOnly = !fromTo
-    ? msg.match(/\b(?:destination\s+to|switch\s+(?:destination|trip)\s+to|go\s+to|trip\s+to|travel(?:ling|ing)?\s+to|vacation\s+to|holiday\s+to|visiting)\s+([A-Za-z][A-Za-z\s]{1,26}?)(?=\s+(?:instead|from|on|for|between|starting)|,|\.|$)/i)
+    ? msg.match(/\b(?:trip\s+plan(?:ning)?\s+(?:to|for|in)|destination\s+to|switch\s+(?:destination|trip)\s+to|go\s+to|trip\s+(?:to|in|for)|travel(?:ling|ing)?\s+to|vacation\s+(?:to|in)|holiday\s+(?:to|in)|visiting)\s+([A-Za-z][A-Za-z\s]{1,26}?)(?=\s+(?:instead|from|on|for|between|starting)|,|\.|$)/i)
     : null;
 
   const dates = parseDateRangeFromText(msg);
@@ -1358,12 +1358,20 @@ async function handleGoalConversation({ message = "", tiles = [], taskId = null,
     const userTurns = (ctx.conversationHistory || []).filter((m) => m.role === "user").length;
     const looksSpecific = userMsg.split(/\s+/).length >= 8 || /\d/.test(userMsg) || userTurns >= 2;
     if (!looksSpecific) {
+      const isTravelGoal = /\b(trip|travel|vacation|holiday|flight|hotel|itinerary|visit)\b/i.test(userMsg);
+      const isLaptopOrTech = /\b(laptop|macbook|thinkpad|phone|gpu|pc|monitor|tablet)\b/i.test(userMsg);
       intakeObj = {
         mode: "clarify",
-        reply: `I'd be glad to help with "${userMsg}". Before I look anything up, what's your main goal, budget or key constraint, and top priority?`,
+        reply: isTravelGoal
+          ? `I'd love to help plan "${userMsg}". Where are you departing from, and what travel dates are you considering?`
+          : `I'd be glad to help with "${userMsg}". What's your main priority or key constraint before I open sources?`,
         hypothesis: userMsg,
         extractedConstraints: [],
-        quickReplies: ["Under ₹60,000, everyday use", "Under ₹80,000, coding & battery", "Best value overall"],
+        quickReplies: isTravelGoal
+          ? ["Dec 15 to Dec 19", "Open flight-booking websites", "Open hotel-booking websites"]
+          : isLaptopOrTech
+          ? ["Under ₹60,000, everyday use", "Under ₹80,000, coding & battery", "Best value overall"]
+          : ["Compare top options", "Show beginner-friendly overview"],
         proposedSources: []
       };
     } else {

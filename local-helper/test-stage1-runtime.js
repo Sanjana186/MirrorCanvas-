@@ -46,23 +46,25 @@ check("1. Syntax check: background.js, canvas.js, silk-bg.js", () => {
   }
 });
 
-check("2. Adaptive screencast pacing, FRAME_ACK backpressure & 1280px virtual desktop viewport", () => {
-  assert(bgSrc.includes("const minInterval = isFocused ? 50 : 600"), "Missing focused/unfocused frame pacing");
-  assert(bgSrc.includes('msg.type === "FRAME_ACK"'), "Missing CDP FRAME_ACK backpressure handler");
-  assert(bgSrc.includes("actionAt > 0"), "Missing instant post-click/key frame guarantee");
-  assert(canvasSrc.includes("Math.max(1280"), "Missing 1280px virtual desktop viewport minimum");
-  assert(canvasSrc.includes('type: "FRAME_ACK"'), "canvas.js must send FRAME_ACK after draw");
+check("2. Zero-drop dirty-rect screencast forwarding & latest-frame-wins client coalescing", () => {
+  assert(!bgSrc.includes("tile.frameInFlight"), "background.js must NOT drop dirty-rect screencast frames");
+  assert(!bgSrc.includes("stopTileScreencast"), "background.js must NOT pause screencast on live tiles");
+  assert(bgSrc.includes('sendCdp(source.tabId, "Page.screencastFrameAck"'), "Immediate screencastFrameAck required");
+  assert(canvasSrc.includes("this.pendingFrameData = base64Data"), "Client latest-frame-wins coalescing required");
+  assert(canvasSrc.includes("Math.max(960"), "Spacious 1:1 desktop viewport required");
 });
 
-check("3. Screencast-first guard & lazy DOM.enable prevent heavy travel SPA stalls", () => {
-  assert(bgSrc.includes("now - (tile.lastScreencastAt || 0) < 700"), "Missing 700ms screencast freshness guard in requestFreshFrame");
-  assert(bgSrc.includes("Date.now() - (tile.lastScreencastAt || 0) < 220"), "Missing screencast guard on tab load complete");
+check("3. Instant single-IPC CLICK without pointermove spam & lazy DOM.enable", () => {
+  assert(canvasSrc.includes('this.canvas.addEventListener("click"'), "Native single-IPC click listener required");
+  assert(!canvasSrc.includes('pointerType: "mouseMoved"'), "Must not spam continuous pointermove IPC over frame port");
+  assert(bgSrc.includes("Date.now() - (tile.lastFrameAt || 0) < 90"), "90ms freshness guard required in requestFreshFrame");
   assert(!bgSrc.includes('await sendCdp(tabId, "DOM.enable");'), "DOM.enable must not run on every spawned tile");
 });
 
-check("4. Heavy SPA DOM extraction cap & no scroll/click background snapshot freezes", () => {
+check("4. Heavy SPA DOM extraction cap, zero click/scroll snapshot freeze & zero CSS blur", () => {
+  const cssSrc = fs.readFileSync(path.join(ROOT, "canvas.css"), "utf8");
   assert(bgSrc.includes("if (scannedNodes > 350"), "Missing 350-node DOM scan cap");
-  assert(bgSrc.includes("stopTileScreencast"), "Missing stopTileScreencast for idle unfocused tabs");
+  assert(!cssSrc.includes("backdrop-filter: blur("), "All real-time CSS backdrop-filter blurs must be removed");
 });
 
 check("5. Silk background uses pure CSS gradient with zero WebGL context overhead", () => {

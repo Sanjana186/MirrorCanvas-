@@ -134,6 +134,8 @@ function parseStrictJson(text) {
   }
 }
 
+const deadModels = new Set();
+
 async function callGeminiRaw({ systemInstruction, parts, cacheKey, temperature = 0.15, timeoutMs = 8500 }) {
   if (cacheKey) {
     const cached = diskCache.get(cacheKey);
@@ -147,13 +149,23 @@ async function callGeminiRaw({ systemInstruction, parts, cacheKey, temperature =
     throw new Error("No Gemini API keys configured");
   }
 
-  const primaryModel = (process.env.GEMINI_MODEL || "gemini-flash-lite-latest").trim();
-  const modelsToTry = [...new Set([primaryModel, "gemini-flash-latest"])];
+  const envModel = (process.env.GEMINI_MODEL || "").trim();
+  // Prioritize fast, active 3.x Flash-Lite / Flash models so requests succeed on attempt #1 (~1s) without 429/404 retry storms
+  const candidateModels = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    envModel,
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest"
+  ].filter((m) => m && !deadModels.has(m));
+  const modelsToTry = [...new Set(candidateModels)];
+
   let lastError = null;
   let attempts = 0;
-  const maxAttempts = Math.min(4, modelsToTry.length * keys.length);
+  const maxAttempts = 6;
 
   for (const model of modelsToTry) {
+    if (deadModels.has(model)) continue;
     for (let i = 0; i < keys.length; i++) {
       if (attempts >= maxAttempts) break;
       attempts += 1;
@@ -191,6 +203,11 @@ async function callGeminiRaw({ systemInstruction, parts, cacheKey, temperature =
           const errText = await res.text().catch(() => "");
           lastError = new Error(`Gemini HTTP ${res.status} (${model}, key #${idx + 1}): ${errText.slice(0, 120)}`);
           console.warn(`[gemini] ${lastError.message}`);
+          // If a model is deprecated/404, mark it dead immediately instead of retrying across remaining keys
+          if (res.status === 404) {
+            deadModels.add(model);
+            break;
+          }
           continue;
         }
 

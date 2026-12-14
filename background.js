@@ -639,43 +639,6 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
 });
 
-let globalFocusedTileId = null;
-
-function startTileScreencast(tile) {
-  if (!tile || !tile.isAttached || tile.screencasting) return;
-  tile.screencasting = true;
-  const sw = tile.streamWidth || tile.width || DESKTOP_VIEWPORT.width;
-  const sh = tile.streamHeight || tile.height || DESKTOP_VIEWPORT.height;
-  sendCdp(tile.tabId, "Page.startScreencast", {
-    format: "jpeg",
-    quality: 64,
-    maxWidth: Math.round(sw),
-    maxHeight: Math.round(sh),
-    everyNthFrame: 1
-  }).catch(() => {
-    tile.screencasting = false;
-  });
-}
-
-function stopTileScreencast(tile) {
-  if (!tile || !tile.isAttached || !tile.screencasting) return;
-  tile.screencasting = false;
-  sendCdp(tile.tabId, "Page.stopScreencast", {}).catch(() => {});
-}
-
-function syncScreencastFocus(activeId) {
-  if (activeId) globalFocusedTileId = activeId;
-  for (const [tId, tile] of activeTiles.entries()) {
-    if (!tile || !tile.isAttached) continue;
-    if (tId === globalFocusedTileId) {
-      startTileScreencast(tile);
-    } else if (tile.loadDone) {
-      // Stop Chrome from encoding 60 FPS JPEGs for idle unfocused tabs!
-      stopTileScreencast(tile);
-    }
-  }
-}
-
 // Update tile URL when page navigates to a new site/page & detect payment gates
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   for (const [tileId, tile] of activeTiles.entries()) {
@@ -690,22 +653,19 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
       }
     }
     if (changeInfo.status === "loading" && activePort) {
-      tile.loadDone = false;
-      startTileScreencast(tile);
       try {
         activePort.postMessage({ type: "TILE_LOADING", tileId, url: changeInfo.url || tile.url });
       } catch (_) {}
     }
     if (changeInfo.status === "complete") {
-      tile.loadDone = true;
       if (activePort) {
         try {
           activePort.postMessage({ type: "TILE_LOAD_COMPLETE", tileId, url: tile.url });
         } catch (_) {}
       }
-      // Capture an immediate frame ONLY if screencast didn't already paint within 220ms
+      // Capture an immediate frame when navigation finishes so clicked links render without needing a scroll
       setTimeout(() => {
-        if (!tile.isAttached || Date.now() - (tile.lastScreencastAt || 0) < 220) return;
+        if (!tile.isAttached || Date.now() - (tile.lastFrameAt || 0) < 120) return;
         sendCdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 68 }).then((res) => {
           if (res && res.data && activePort) {
             tile.lastFrameAt = Date.now();
@@ -714,14 +674,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
             } catch (_) {}
           }
         }).catch(() => {});
-      }, 150);
-      // After initial paint settles, pause screencast on unfocused background tabs so Chrome stays fast!
-      setTimeout(() => {
-        if (tile.isAttached && tile.loadDone && globalFocusedTileId && globalFocusedTileId !== tileId) {
-          stopTileScreencast(tile);
-        }
-      }, 1000);
-      scheduleSnapshot(3000, false);
+      }, 120);
+      scheduleSnapshot(2000, false);
     }
   }
 });
@@ -752,9 +706,9 @@ chrome.runtime.onConnect.addListener((port) => {
     }
   }
 
-  let focusedTileId = null;
-
   // Screencast frame & file chooser listener multiplexed across all active tiles
+  // CRITICAL: Never drop Page.screencastFrame events! Chrome's screencast is dirty-rect driven,
+  // so dropping frames loses the final settled frame of a click, dropdown, or scroll.
   const onEvent = (source, method, params) => {
     let matchedTileId = null;
     for (const [tId, tile] of activeTiles.entries()) {
@@ -767,40 +721,18 @@ chrome.runtime.onConnect.addListener((port) => {
 
     if (method === "Page.screencastFrame") {
       const tile = activeTiles.get(matchedTileId);
-      const now = Date.now();
-      const sessionId = params.sessionId;
-      if (tile) {
-        tile.lastScreencastAt = now;
-        const isFocused = !focusedTileId || focusedTileId === matchedTileId;
-        const minInterval = isFocused ? 50 : 600;
-        const firstFrame = !tile.lastFrameAt;
-        if (!firstFrame && now - tile.lastFrameAt < minInterval) {
-          // Drop skipped frame immediately and ACK so compositor stays unblocked
-          sendCdp(source.tabId, "Page.screencastFrameAck", { sessionId });
-          return;
-        }
-        tile.lastFrameAt = now;
-        // True CDP backpressure: hold ACK until canvas.js finishes drawing (with 220ms safety auto-ACK!)
-        if (tile.ackTimer) clearTimeout(tile.ackTimer);
-        tile.pendingAckSessionId = sessionId;
-        tile.ackTimer = setTimeout(() => {
-          if (tile.pendingAckSessionId === sessionId) {
-            tile.pendingAckSessionId = null;
-            sendCdp(source.tabId, "Page.screencastFrameAck", { sessionId });
-          }
-        }, 220);
-      } else {
-        sendCdp(source.tabId, "Page.screencastFrameAck", { sessionId });
-      }
+      if (tile) tile.lastFrameAt = Date.now();
       try {
         port.postMessage({
           type: "FRAME",
           tileId: matchedTileId,
-          sessionId,
           data: params.data,
           metadata: params.metadata
         });
       } catch (_) {}
+      sendCdp(source.tabId, "Page.screencastFrameAck", {
+        sessionId: params.sessionId
+      });
     }
 
     if (method === "Page.fileChooserOpened") {
@@ -828,11 +760,8 @@ chrome.runtime.onConnect.addListener((port) => {
       }
 
       const mode = msg.mode || "desktop";
-      const width = msg.width || (mode === "desktop" ? 1280 : MOBILE_VIEWPORT.width);
-      const height = msg.height || (mode === "desktop" ? 900 : MOBILE_VIEWPORT.height);
-      const streamWidth = msg.streamWidth || width;
-      const streamHeight = msg.streamHeight || height;
-      const dpr = 1;
+      const width = msg.width || (mode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width);
+      const height = msg.height || (mode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height);
 
       // Open as a tab in the current Chrome window (avoids Windows native window occlusion stalling paint)
       const tab = await chrome.tabs.create({ url: "about:blank", active: false });
@@ -859,16 +788,12 @@ chrome.runtime.onConnect.addListener((port) => {
         mode,
         width,
         height,
-        streamWidth,
-        streamHeight,
-        dpr,
         lastFrameAt: 0,
         lastText: ""
       });
 
       await sendCdp(tabId, "Page.enable");
-      // NOTE: Do NOT call DOM.enable on spawn — it adds 3-5x Blink mutation overhead on heavy travel SPAs!
-      // DOM.enable is called lazily on-demand inside UPLOAD_FILE only.
+      // NOTE: DOM.enable is called lazily on-demand inside UPLOAD_FILE only (avoids heavy Blink mutation tracking).
       await sendCdp(tabId, "Page.setInterceptFileChooserDialog", { enabled: true }).catch(() => {});
 
       await sendCdp(tabId, "Page.addScriptToEvaluateOnNewDocument", {
@@ -895,7 +820,7 @@ chrome.runtime.onConnect.addListener((port) => {
       await sendCdp(tabId, "Emulation.setDeviceMetricsOverride", {
         width,
         height,
-        deviceScaleFactor: dpr,
+        deviceScaleFactor: 1,
         mobile: mode !== "desktop",
         fitWindow: false
       });
@@ -906,13 +831,9 @@ chrome.runtime.onConnect.addListener((port) => {
         configuration: mode !== "desktop" ? "mobile" : "desktop"
       });
 
-      const curTile = activeTiles.get(tileId);
-      if (curTile) curTile.screencasting = true;
       await sendCdp(tabId, "Page.startScreencast", {
         format: "jpeg",
-        quality: 64,
-        maxWidth: Math.round(streamWidth),
-        maxHeight: Math.round(streamHeight),
+        quality: 60,
         everyNthFrame: 1
       });
 
@@ -970,20 +891,8 @@ chrome.runtime.onConnect.addListener((port) => {
   }
 
   port.onMessage.addListener(async (msg) => {
-    // 0. MV3 KEEPALIVE HEARTBEAT + CDP FRAME BACKPRESSURE ACK
-    if (msg.type === "PING") return;
-    if (msg.type === "FRAME_ACK") {
-      const tile = activeTiles.get(msg.tileId);
-      if (tile && tile.isAttached && msg.sessionId && tile.pendingAckSessionId === msg.sessionId) {
-        tile.pendingAckSessionId = null;
-        if (tile.ackTimer) {
-          clearTimeout(tile.ackTimer);
-          tile.ackTimer = null;
-        }
-        sendCdp(tile.tabId, "Page.screencastFrameAck", { sessionId: msg.sessionId });
-      }
-      return;
-    }
+    // 0. MV3 KEEPALIVE HEARTBEAT
+    if (msg.type === "PING" || msg.type === "FRAME_ACK") return;
 
     // 1. SPAWN A NEW TILE TAB (or RECONNECT_TILE for detached/failed tile recovery)
     if (msg.type === "SPAWN_TILE" || msg.type === "RECONNECT_TILE") {
@@ -996,23 +905,19 @@ chrome.runtime.onConnect.addListener((port) => {
       Promise.all(sites.map((site) => spawnSingleTile(site))).catch(() => {});
     }
 
-    // 1b. TOGGLE / RESIZE VIEWPORT (Mobile vs Desktop or custom size — preserves crispness & never reloads on auto-layout!)
+    // 1b. TOGGLE / RESIZE VIEWPORT (Mobile vs Desktop or custom size — never reloads on auto-layout!)
     if (msg.type === "SET_VIEWPORT") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
         const prevMode = tile.mode;
         const mode = msg.mode || tile.mode;
-        const width = msg.width || (mode === "desktop" ? 1280 : MOBILE_VIEWPORT.width);
-        const height = msg.height || (mode === "desktop" ? 900 : MOBILE_VIEWPORT.height);
-        const dpr = 1;
-        tile.streamWidth = msg.streamWidth || width;
-        tile.streamHeight = msg.streamHeight || height;
-        const modeSwitched = prevMode !== mode && Boolean(msg.explicitModeSwitch);
+        const width = msg.width || (mode === "desktop" ? DESKTOP_VIEWPORT.width : MOBILE_VIEWPORT.width);
+        const height = msg.height || (mode === "desktop" ? DESKTOP_VIEWPORT.height : MOBILE_VIEWPORT.height);
+        const modeSwitched = prevMode !== mode && (msg.explicitModeSwitch === undefined || Boolean(msg.explicitModeSwitch));
 
         tile.mode = mode;
         tile.width = width;
         tile.height = height;
-        tile.dpr = dpr;
         tile.nativeJumped = false;
 
         try {
@@ -1030,7 +935,7 @@ chrome.runtime.onConnect.addListener((port) => {
           await sendCdp(tile.tabId, "Emulation.setDeviceMetricsOverride", {
             width,
             height,
-            deviceScaleFactor: dpr,
+            deviceScaleFactor: 1,
             mobile: mode !== "desktop",
             fitWindow: false
           });
@@ -1042,7 +947,6 @@ chrome.runtime.onConnect.addListener((port) => {
             configuration: mode !== "desktop" ? "mobile" : "desktop"
           });
 
-          // Only reload when the user EXPLICITLY clicked Phone <-> Desktop toggle (never on auto-resize!)
           if (modeSwitched) {
             const tab = await chrome.tabs.get(tile.tabId).catch(() => null);
             if (tab && tab.url) {
@@ -1058,8 +962,8 @@ chrome.runtime.onConnect.addListener((port) => {
             }
           }
 
-          // Trigger immediate crisp frame capture
-          sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 82 }).then((res) => {
+          // Trigger immediate frame capture
+          sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 72 }).then((res) => {
             if (res && res.data) {
               tile.lastFrameAt = Date.now();
               port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });
@@ -1089,24 +993,17 @@ chrome.runtime.onConnect.addListener((port) => {
       await cleanupAllTiles();
     }
 
-    // Snappy post-action frame guarantee:
-    // - For discrete clicks/keys (actionAt set): if NO screencast frame arrived AFTER the click within delayMs, capture 1 fast frame immediately!
-    // - For continuous scroll (actionAt = 0): only fall back if screencast stalled > 700ms.
-    function requestFreshFrame(tileId, tile, delayMs = 60, forceLive = false, actionAt = 0) {
+    // Single-flight, debounced frame capture — NEVER stacks concurrent Page.captureScreenshot calls!
+    function requestFreshFrame(tileId, tile, delayMs = 90) {
       if (!tile || !tile.isAttached) return;
-      const runCapture = () => {
+      if (tile.frameTimer) clearTimeout(tile.frameTimer);
+      tile.frameTimer = setTimeout(() => {
+        tile.frameTimer = null;
         if (!tile.isAttached || tile.capturingFrame) return;
-        const now = Date.now();
-        if (actionAt > 0) {
-          // If screencast ALREADY painted a fresh frame AFTER this click/key, skip!
-          if ((tile.lastScreencastAt || 0) >= actionAt) return;
-        } else {
-          // Continuous scroll: don't fight active screencast
-          if (now - (tile.lastScreencastAt || 0) < 700) return;
-          if (!forceLive && now - (tile.lastFrameAt || 0) < 160) return;
-        }
+        // Skip screenshot if Page.startScreencast ALREADY delivered a fresh frame recently
+        if (Date.now() - (tile.lastFrameAt || 0) < 90) return;
         tile.capturingFrame = true;
-        sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 64 })
+        sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 58 })
           .then((res) => {
             if (res && res.data && activePort) {
               tile.lastFrameAt = Date.now();
@@ -1117,17 +1014,11 @@ chrome.runtime.onConnect.addListener((port) => {
           .finally(() => {
             tile.capturingFrame = false;
           });
-      };
-
-      if (tile.frameTimer) clearTimeout(tile.frameTimer);
-      tile.frameTimer = setTimeout(() => {
-        tile.frameTimer = null;
-        runCapture();
       }, delayMs);
     }
 
-    // 3a. REAL 1:1 DESKTOP POINTER EVENTS (hover, mousedown, drag-select, mouseup — fixes dropdowns & date pickers!)
-    if (msg.type === "POINTER_EVENT") {
+    // 3. RELAY CLICKS (Instant non-blocking CDP mouse dispatch — exact 4b846d7 architecture)
+    if (msg.type === "CLICK") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
         if (tile.nativeJumped) await restoreSpatialViewport(tile);
@@ -1135,80 +1026,30 @@ chrome.runtime.onConnect.addListener((port) => {
         const curH = tile.height || DESKTOP_VIEWPORT.height;
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
-        const pType = msg.pointerType;
-
-        if (pType === "mouseMoved") {
-          sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
-            type: "mouseMoved",
-            x,
-            y,
-            buttons: Number(msg.buttons) || 0,
-            modifiers: Number(msg.modifiers) || 0
-          }).catch(() => {});
-          if (msg.buttons) requestFreshFrame(msg.tileId, tile, 65, true);
-        } else if (pType === "mousePressed") {
-          const clickAt = Date.now();
-          focusedTileId = msg.tileId;
-          syncScreencastFocus(msg.tileId);
-          tile.lastClick = { x, y, at: clickAt };
-          sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
-            type: "mousePressed",
-            x,
-            y,
-            button: msg.button || "left",
-            buttons: Number(msg.buttons) || 1,
-            clickCount: Number(msg.clickCount) || 1,
-            modifiers: Number(msg.modifiers) || 0
-          }).catch(() => {});
-          requestFreshFrame(msg.tileId, tile, 45, true, clickAt);
-        } else if (pType === "mouseReleased") {
-          const relAt = Date.now();
-          sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
-            type: "mouseReleased",
-            x,
-            y,
-            button: msg.button || "left",
-            buttons: 0,
-            clickCount: Number(msg.clickCount) || 1,
-            modifiers: Number(msg.modifiers) || 0
-          }).catch(() => {});
-          requestFreshFrame(msg.tileId, tile, 50, true, relAt);
-        }
-      }
-    }
-
-    // 3. RELAY CLICKS (Legacy fallback)
-    if (msg.type === "CLICK") {
-      const tile = activeTiles.get(msg.tileId);
-      if (tile && tile.isAttached) {
-        if (tile.nativeJumped) await restoreSpatialViewport(tile);
-        const curW = tile.width || MOBILE_VIEWPORT.width;
-        const curH = tile.height || MOBILE_VIEWPORT.height;
-        const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
-        const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
+        const button = msg.button || "left";
+        const clickCount = Number(msg.clickCount) || 1;
+        const modifiers = Number(msg.modifiers) || 0;
 
         tile.lastClick = { x, y, at: Date.now() };
-        sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y }).catch(() => {});
-        sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }).catch(() => {});
-        sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }).catch(() => {});
+        sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers }).catch(() => {});
+        sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons: 1, clickCount, modifiers }).catch(() => {});
+        sendCdp(tile.tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons: 0, clickCount, modifiers }).catch(() => {});
 
-        requestFreshFrame(msg.tileId, tile, 90, true);
-        scheduleSnapshot(1400, false);
+        requestFreshFrame(msg.tileId, tile, 110);
       }
     }
 
-    // 4. RELAY SCROLL (Pure non-blocking CDP mouseWheel + paced live frame refresh + debounced viewport snapshot)
+    // 4. RELAY SCROLL (Pure non-blocking CDP mouseWheel + single debounced trailing frame refresh)
     if (msg.type === "SCROLL") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
-        const curW = tile.width || MOBILE_VIEWPORT.width;
-        const curH = tile.height || MOBILE_VIEWPORT.height;
+        const curW = tile.width || DESKTOP_VIEWPORT.width;
+        const curH = tile.height || DESKTOP_VIEWPORT.height;
         const scrollY = Math.round(msg.deltaY || 0);
         const scrollX = Math.round(msg.deltaX || 0);
         const x = Math.max(0, Math.min(curW, Math.round(msg.ratioX * curW)));
         const y = Math.max(0, Math.min(curH, Math.round(msg.ratioY * curH)));
 
-        // Keep hover target synced for nested scroll containers (modals, airport dropdowns, sidebars)
         sendCdp(tile.tabId, "Input.dispatchMouseEvent", {
           type: "mouseWheel",
           x,
@@ -1217,9 +1058,7 @@ chrome.runtime.onConnect.addListener((port) => {
           deltaY: scrollY
         }).catch(() => {});
 
-        focusedTileId = msg.tileId;
-        syncScreencastFocus(msg.tileId);
-        requestFreshFrame(msg.tileId, tile, 120, true);
+        requestFreshFrame(msg.tileId, tile, 75);
       }
     }
 
@@ -1237,11 +1076,11 @@ chrome.runtime.onConnect.addListener((port) => {
           type: msg.touchType,
           touchPoints: points
         }).catch(() => {});
-        requestFreshFrame(msg.tileId, tile, 75, true);
+        requestFreshFrame(msg.tileId, tile, 90);
       }
     }
 
-    // 6. RELAY KEYBOARD (Instant non-blocking CDP key dispatch with full modifiers + live visual feedback)
+    // 6. RELAY KEYBOARD (Instant non-blocking CDP key dispatch with modifiers + debounced visual update)
     if (msg.type === "KEY") {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached) {
@@ -1296,7 +1135,7 @@ chrome.runtime.onConnect.addListener((port) => {
           }).catch(() => {});
         }
 
-        requestFreshFrame(msg.tileId, tile, 65, true);
+        requestFreshFrame(msg.tileId, tile, 80);
       }
     }
 
@@ -1305,7 +1144,7 @@ chrome.runtime.onConnect.addListener((port) => {
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached && msg.text) {
         sendCdp(tile.tabId, "Input.insertText", { text: msg.text }).catch(() => {});
-        requestFreshFrame(msg.tileId, tile, 65, true);
+        requestFreshFrame(msg.tileId, tile, 80);
       }
     }
 
@@ -1336,13 +1175,11 @@ chrome.runtime.onConnect.addListener((port) => {
       }
     }
 
-    // 9. ACTIVE TILE FOCUS TRACKING + ACTIVE-ONLY SCREENCAST + 500ms STALL WATCHDOG
+    // 9. ACTIVE TILE 500ms STALL WATCHDOG
     if (msg.type === "SET_ACTIVE_TILE") {
-      focusedTileId = msg.tileId || focusedTileId;
-      syncScreencastFocus(msg.tileId);
       const tile = activeTiles.get(msg.tileId);
       if (tile && tile.isAttached && Date.now() - (tile.lastFrameAt || 0) > 500) {
-        sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 75 }).then((res) => {
+        sendCdp(tile.tabId, "Page.captureScreenshot", { format: "jpeg", quality: 72 }).then((res) => {
           if (res && res.data) {
             tile.lastFrameAt = Date.now();
             port.postMessage({ type: "FRAME", tileId: msg.tileId, data: res.data });

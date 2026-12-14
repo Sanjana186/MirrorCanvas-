@@ -452,7 +452,7 @@ class TileInstance {
     this.dragStrip = this.card.querySelector(".tile-drag-strip");
     this.canvasContainer = this.card.querySelector(".canvas-container");
     this.canvas = this.card.querySelector("canvas");
-    this.ctx = this.canvas.getContext("2d", { alpha: false, desynchronized: true }) || this.canvas.getContext("2d");
+    this.ctx = this.canvas.getContext("2d");
     this.loader = this.card.querySelector(".loader-overlay");
     this.cropOverlay = this.card.querySelector(".tile-crop-overlay");
     this.cropBox = this.card.querySelector(".tile-crop-box");
@@ -497,33 +497,13 @@ class TileInstance {
 
   drawCurrentImage() {
     if (!this.img || !this.img.complete || !this.img.naturalWidth || !this.img.naturalHeight) return;
-    const nw = this.img.naturalWidth;
-    const nh = this.img.naturalHeight;
     const bw = this.canvas.width;
     const bh = this.canvas.height;
-    const exactMatch = Math.abs(nw - bw) <= 2 && Math.abs(nh - bh) <= 2;
-    this.ctx.imageSmoothingEnabled = !exactMatch;
-    if (!exactMatch) this.ctx.imageSmoothingQuality = "medium";
-    // Opaque JPEG covers full canvas — skip redundant clearRect!
-    const targetAspect = bw / Math.max(1, bh);
-    const frameAspect = nw / Math.max(1, nh);
-    if (Math.abs(frameAspect - targetAspect) > 0.08) {
-      if (frameAspect > targetAspect) {
-        const sourceW = Math.round(nh * targetAspect);
-        this.ctx.drawImage(this.img, 0, 0, sourceW, nh, 0, 0, bw, bh);
-      } else {
-        const sourceH = Math.round(nw / targetAspect);
-        this.ctx.drawImage(this.img, 0, 0, nw, sourceH, 0, 0, bw, bh);
-      }
-    } else {
-      this.ctx.drawImage(this.img, 0, 0, bw, bh);
-    }
+    this.ctx.drawImage(this.img, 0, 0, bw, bh);
   }
 
   setSize(w, h, mode, { showLoader = true, manual = true, explicitModeSwitch = false } = {}) {
     const targetMode = mode || this.mode || (w > 550 ? "desktop" : "mobile");
-    const headerH = this.header ? this.header.offsetHeight || 42 : 42;
-    this.dpr = 1;
 
     // Avoid wiping <canvas> bitmap or firing redundant SET_VIEWPORT on minor UI banner/tray height shifts
     if (
@@ -532,22 +512,16 @@ class TileInstance {
       !explicitModeSwitch &&
       this.mode === targetMode &&
       Math.abs(this.width - w) <= 4 &&
-      Math.abs(this.height - h) <= 12
+      Math.abs(this.height - h) <= 16
     ) {
-      this.card.style.height = `${this.height + headerH}px`;
       return;
     }
 
     this.hasInitialSize = true;
     this.mode = targetMode;
-    this.width = w;
-    this.height = h;
     if (manual) {
       this.manualResized = true;
     }
-
-    this.card.style.width = `${w}px`;
-    this.card.style.height = `${h + headerH}px`;
 
     if (targetMode === "desktop") {
       this.card.classList.add("desktop-mode");
@@ -559,40 +533,38 @@ class TileInstance {
       if (this.btnDesktop) this.btnDesktop.classList.remove("active");
     }
 
-    // Virtual full-desktop viewport (>= 1280px wide, exact same aspect ratio) so multi-column apps
-    // like Notion, MakeMyTrip, and Booking.com NEVER squish into broken single-letter columns!
-    const vw = targetMode === "desktop" ? Math.max(1280, Math.round(w)) : Math.round(w);
-    const vh = targetMode === "desktop" ? Math.max(720, Math.round(h * (vw / Math.max(1, w)))) : Math.round(h);
-    this.virtualWidth = vw;
-    this.virtualHeight = vh;
+    // Set card width first so header height settles, then set exact card height
+    this.card.style.width = `${w}px`;
+    const headerH = this.header ? this.header.offsetHeight || 82 : 82;
+    this.card.style.height = `${h + headerH}px`;
 
-    // Backing store matches card at 1.25x in desktop mode so 1280px downscales crisply
-    const backingScale = targetMode === "desktop" ? 1.25 : 1;
-    const backingW = Math.round(w * backingScale);
-    const backingH = Math.round(h * backingScale);
-    this.canvas.style.width = `${w}px`;
-    this.canvas.style.height = `${h}px`;
-    if (this.canvas.width !== backingW || this.canvas.height !== backingH) {
-      this.canvas.width = backingW;
-      this.canvas.height = backingH;
+    // Measure actual rendered canvas container 1:1 so CDP viewport matches DOM pixels 100%
+    const containerRect = this.canvasContainer ? this.canvasContainer.getBoundingClientRect() : null;
+    const visW = Math.max(320, Math.round((containerRect && containerRect.width) || w));
+    const visH = Math.max(300, Math.round((containerRect && containerRect.height) || h));
+    this.width = visW;
+    this.height = visH;
+
+    if (this.canvas.width !== visW || this.canvas.height !== visH) {
+      this.canvas.width = visW;
+      this.canvas.height = visH;
       this.drawCurrentImage();
     }
 
     if (this.isLocalDoc) return;
 
-    if (showLoader) {
+    if (showLoader && this.tabId) {
       this.loader.style.display = "flex";
       this.loader.querySelector("p").textContent = `Switching to ${targetMode} view & updating...`;
     }
 
+    if (!this.tabId && !explicitModeSwitch && !manual) return;
+
     port.postMessage({
       type: "SET_VIEWPORT",
       tileId: this.id,
-      width: vw,
-      height: vh,
-      streamWidth: backingW,
-      streamHeight: backingH,
-      dpr: 1,
+      width: visW,
+      height: visH,
       mode: targetMode,
       explicitModeSwitch: Boolean(explicitModeSwitch)
     });
@@ -670,9 +642,11 @@ class TileInstance {
       destroyTile(this.id);
     };
 
-    // 1:1 Pointer Lifecycle Relay (Hover, Click, Drag-Select, Dropdowns, Date Pickers — isolated per tile via setPointerCapture)
+    // Click / Tap Relay (Instant single-IPC CLICK — exact 4b846d7 architecture, zero pointermove spam!)
     let isPointerDown = false;
-    let lastMoveSentAt = 0;
+    let startX = 0;
+    let startY = 0;
+    let wasDragging = false;
 
     const getPointerRatios = (e) => {
       const rect = this.canvas.getBoundingClientRect();
@@ -685,31 +659,46 @@ class TileInstance {
     const getModifiers = (e) =>
       (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 
-    const buttonName = (b) => (b === 2 ? "right" : b === 1 ? "middle" : "left");
+    this.canvas.addEventListener("click", (e) => {
+      this.canvas.focus({ preventScroll: true });
+      if (wasDragging) return;
+      const { ratioX, ratioY } = getPointerRatios(e);
+      port.postMessage({
+        type: "CLICK",
+        tileId: this.id,
+        ratioX,
+        ratioY,
+        button: "left",
+        clickCount: Math.max(1, e.detail || 1),
+        modifiers: getModifiers(e)
+      });
+    });
 
-    this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    this.canvas.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      this.canvas.focus({ preventScroll: true });
+      const { ratioX, ratioY } = getPointerRatios(e);
+      port.postMessage({
+        type: "CLICK",
+        tileId: this.id,
+        ratioX,
+        ratioY,
+        button: "right",
+        clickCount: 1,
+        modifiers: getModifiers(e)
+      });
+    });
 
+    // Mobile Touch Drag / Swipe (only sends IPC in mobile mode!)
     this.canvas.addEventListener("pointerdown", (e) => {
       this.canvas.focus({ preventScroll: true });
       isPointerDown = true;
-      try {
-        this.canvas.setPointerCapture(e.pointerId);
-      } catch (_) {}
-      const { ratioX, ratioY } = getPointerRatios(e);
+      wasDragging = false;
+      startX = e.clientX;
+      startY = e.clientY;
 
-      if (this.mode === "desktop") {
-        port.postMessage({
-          type: "POINTER_EVENT",
-          tileId: this.id,
-          pointerType: "mousePressed",
-          ratioX,
-          ratioY,
-          button: buttonName(e.button),
-          buttons: e.buttons || 1,
-          clickCount: Math.max(1, e.detail || 1),
-          modifiers: getModifiers(e)
-        });
-      } else {
+      if (this.mode !== "desktop") {
+        const { ratioX, ratioY } = getPointerRatios(e);
         port.postMessage({
           type: "TOUCH_EVENT",
           tileId: this.id,
@@ -719,92 +708,41 @@ class TileInstance {
       }
     });
 
-    this.canvas.addEventListener("pointermove", (e) => {
-      // Never send hover IPC to unfocused tiles!
-      if (!isPointerDown && focusedTileId !== this.id) return;
-      const now = Date.now();
-      const moveInterval = isPointerDown ? 36 : 140;
-      if (now - lastMoveSentAt < moveInterval) return;
-      lastMoveSentAt = now;
-      const { ratioX, ratioY } = getPointerRatios(e);
+    window.addEventListener("pointermove", (e) => {
+      if (!isPointerDown) return;
+      const dist = Math.hypot(e.clientX - startX, e.clientY - startY);
+      if (dist > 6) wasDragging = true;
+      if (this.mode === "desktop") return;
 
-      if (this.mode === "desktop") {
-        port.postMessage({
-          type: "POINTER_EVENT",
-          tileId: this.id,
-          pointerType: "mouseMoved",
-          ratioX,
-          ratioY,
-          buttons: isPointerDown ? e.buttons || 1 : 0,
-          modifiers: getModifiers(e)
-        });
-      } else if (isPointerDown) {
-        port.postMessage({
-          type: "TOUCH_EVENT",
-          tileId: this.id,
-          touchType: "touchMove",
-          touchPoints: [{ ratioX, ratioY }]
-        });
-      }
+      const { ratioX, ratioY } = getPointerRatios(e);
+      port.postMessage({
+        type: "TOUCH_EVENT",
+        tileId: this.id,
+        touchType: "touchMove",
+        touchPoints: [{ ratioX, ratioY }]
+      });
     });
 
-    const handlePointerEnd = (e) => {
+    window.addEventListener("pointerup", (e) => {
       if (!isPointerDown) return;
       isPointerDown = false;
-      try {
-        if (this.canvas.hasPointerCapture(e.pointerId)) {
-          this.canvas.releasePointerCapture(e.pointerId);
-        }
-      } catch (_) {}
+      if (this.mode === "desktop") return;
+
       const { ratioX, ratioY } = getPointerRatios(e);
+      port.postMessage({
+        type: "TOUCH_EVENT",
+        tileId: this.id,
+        touchType: "touchEnd",
+        touchPoints: [{ ratioX, ratioY }]
+      });
+    });
 
-      if (this.mode === "desktop") {
-        port.postMessage({
-          type: "POINTER_EVENT",
-          tileId: this.id,
-          pointerType: "mouseReleased",
-          ratioX,
-          ratioY,
-          button: buttonName(e.button),
-          buttons: 0,
-          clickCount: Math.max(1, e.detail || 1),
-          modifiers: getModifiers(e)
-        });
-      } else {
-        port.postMessage({
-          type: "TOUCH_EVENT",
-          tileId: this.id,
-          touchType: "touchEnd",
-          touchPoints: [{ ratioX, ratioY }]
-        });
-      }
-    };
-
-    this.canvas.addEventListener("pointerup", handlePointerEnd);
-    this.canvas.addEventListener("pointercancel", handlePointerEnd);
-
-    // Zero-latency Leading-Edge Wheel Scroll Relay (immediate first tick + 16ms 60Hz coalescing)
+    // Native Wheel Scroll Relay (24ms coalescing for buttery-smooth zero-lag scrolling)
     let scrollTimer = null;
     let pendingDeltaX = 0;
     let pendingDeltaY = 0;
     let lastWheelRatioX = 0.5;
     let lastWheelRatioY = 0.5;
-    let lastWheelSentAt = 0;
-
-    const flushWheel = () => {
-      if (pendingDeltaX === 0 && pendingDeltaY === 0) return;
-      lastWheelSentAt = performance.now();
-      port.postMessage({
-        type: "SCROLL",
-        tileId: this.id,
-        ratioX: lastWheelRatioX,
-        ratioY: lastWheelRatioY,
-        deltaX: pendingDeltaX,
-        deltaY: pendingDeltaY
-      });
-      pendingDeltaX = 0;
-      pendingDeltaY = 0;
-    };
 
     this.canvas.addEventListener(
       "wheel",
@@ -822,14 +760,20 @@ class TileInstance {
         pendingDeltaX += e.deltaX * scale;
         pendingDeltaY += e.deltaY * scale;
 
-        const now = performance.now();
-        if (!scrollTimer && now - lastWheelSentAt >= 16) {
-          flushWheel();
-        } else if (!scrollTimer) {
+        if (!scrollTimer) {
           scrollTimer = setTimeout(() => {
+            port.postMessage({
+              type: "SCROLL",
+              tileId: this.id,
+              ratioX: lastWheelRatioX,
+              ratioY: lastWheelRatioY,
+              deltaX: pendingDeltaX,
+              deltaY: pendingDeltaY
+            });
+            pendingDeltaX = 0;
+            pendingDeltaY = 0;
             scrollTimer = null;
-            flushWheel();
-          }, 16);
+          }, 24);
         }
       },
       { passive: false }
@@ -1385,42 +1329,28 @@ class TileInstance {
       url: this.url,
       mode: this.mode,
       width: this.width,
-      height: this.height,
-      dpr: Math.min(1.25, window.devicePixelRatio || 1)
+      height: this.height
     });
     logActivity("BOARD", `Reconnecting tile ${this.getDomain(this.url)}`);
   }
 
-  // Latest-frame-wins renderer with CDP FRAME_ACK backpressure (zero queued frame lag!)
-  renderFrame(base64Data, metadata = null, sessionId = null) {
+  // Latest-frame-wins renderer (exact 4b846d7 architecture — zero FRAME_ACK reverse IPC traffic!)
+  renderFrame(base64Data) {
     this.loader.style.display = "none";
     if (this.tileState === "disconnected" || this.tileState === "error" || this.tileState === "slow") {
       this.setTileStatus("live");
     }
-    const ackNow = (sid) => {
-      if (sid !== null && sid !== undefined) {
-        port.postMessage({ type: "FRAME_ACK", tileId: this.id, sessionId: sid });
-      }
-    };
     if (this.decodingFrame) {
-      // Drop superseded pending frame immediately and ACK it
-      if (this.pendingFrameSessionId !== null && this.pendingFrameSessionId !== undefined) {
-        ackNow(this.pendingFrameSessionId);
-      }
       this.pendingFrameData = base64Data;
-      this.pendingFrameSessionId = sessionId;
       return;
     }
     this.decodingFrame = true;
     const finish = () => {
-      ackNow(sessionId);
       this.decodingFrame = false;
       if (this.pendingFrameData) {
         const next = this.pendingFrameData;
-        const nextSid = this.pendingFrameSessionId;
         this.pendingFrameData = null;
-        this.pendingFrameSessionId = null;
-        this.renderFrame(next, null, nextSid);
+        this.renderFrame(next);
       }
     };
     this.img.onload = () => {
@@ -1497,14 +1427,14 @@ function setFocusedTile(tileId) {
 // - Opening a new tile from Chat or toggling Side Chat NEVER shrinks or reflows existing tiles.
 // - Only sizes uninitialized tiles (or resets all when user explicitly clicks Equal/Reset layout).
 function getStableTileSize(tileMode = "desktop") {
-  const availW = viewportStage ? Math.max(760, viewportStage.clientWidth - 28) : 920;
-  const availH = viewportStage ? Math.max(500, viewportStage.clientHeight - 20) : 680;
-  const headerH = 44;
-  const canvasH = Math.max(460, Math.min(860, availH - headerH));
+  const availW = viewportStage ? Math.max(960, viewportStage.clientWidth - 28) : 1040;
+  const availH = viewportStage ? Math.max(520, viewportStage.clientHeight - 20) : 680;
+  const headerH = 84;
+  const canvasH = Math.max(460, Math.min(820, availH - headerH));
   if (tileMode !== "desktop") {
-    return { width: 412, height: Math.max(540, Math.min(860, canvasH)) };
+    return { width: 412, height: Math.max(540, Math.min(820, canvasH)) };
   }
-  const width = Math.max(780, Math.min(920, availW));
+  const width = Math.max(960, Math.min(1060, availW));
   return { width, height: canvasH };
 }
 
@@ -1568,19 +1498,13 @@ function spawnTile(url, mode = currentDefaultMode) {
   tile.card.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "end" });
 
   if (!tile.isLocalDoc) {
-    const tMode = tile.mode || mode;
-    const vw = tile.virtualWidth || (tMode === "desktop" ? Math.max(1280, Math.round(tile.width)) : Math.round(tile.width));
-    const vh = tile.virtualHeight || (tMode === "desktop" ? Math.max(720, Math.round(tile.height * (vw / Math.max(1, tile.width)))) : Math.round(tile.height));
     port.postMessage({
       type: "SPAWN_TILE",
       tileId,
       url: targetUrl,
-      mode: tMode,
-      width: vw,
-      height: vh,
-      streamWidth: tile.canvas ? tile.canvas.width : tile.width,
-      streamHeight: tile.canvas ? tile.canvas.height : tile.height,
-      dpr: 1
+      mode: tile.mode || mode,
+      width: tile.width,
+      height: tile.height
     });
   }
 
